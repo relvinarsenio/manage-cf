@@ -57,7 +57,7 @@ dotnet publish -c Release -r linux-x64
 dotnet publish -c Release -r osx-arm64
 ```
 
-Native AOT memerlukan toolchain C/C++ yang dibutuhkan .NET pada mesin build. Publish Native AOT lintas OS tidak didukung; jalankan publish terpisah pada setiap OS target. Hasilnya berada di `bin/Release/net11.0/<RID>/publish/` (`manage-cf.exe` di Windows, `manage-cf` di Linux/macOS).
+Native AOT memerlukan toolchain C/C++ yang dibutuhkan .NET pada mesin build. Project memilih optimasi ukuran binary (`OptimizationPreference=Size`); ini dapat memberi sedikit tradeoff pada kecepatan CPU dibanding optimasi kecepatan, sementara command ini dominan menunggu I/O jaringan. Publish Native AOT lintas OS tidak didukung; jalankan publish terpisah pada setiap OS target. Hasilnya berada di `bin/Release/net11.0/<RID>/publish/` (`manage-cf.exe` di Windows, `manage-cf` di Linux/macOS).
 
 Project tidak mendeklarasikan package NuGet pihak ketiga. .NET SDK tetap diperlukan untuk build, dan toolchain native diperlukan untuk Native AOT.
 

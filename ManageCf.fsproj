@@ -11,6 +11,7 @@
 		<OtherFlags>--checknulls+ --reflectionfree</OtherFlags>
 		<RuntimeIdentifier Condition="'$(RuntimeIdentifier)' == ''">$(NETCoreSdkRuntimeIdentifier)</RuntimeIdentifier>
 		<PublishAot>true</PublishAot>
+		<OptimizationPreference>Size</OptimizationPreference>
 		<TreatWarningsAsErrors>true</TreatWarningsAsErrors>
 	</PropertyGroup>
 
