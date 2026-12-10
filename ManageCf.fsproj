@@ -1,0 +1,30 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+	<PropertyGroup>
+		<OutputType>Exe</OutputType>
+		<TargetFramework>net11.0</TargetFramework>
+		<AssemblyName>manage-cf</AssemblyName>
+		<RootNamespace>ManageCf</RootNamespace>
+		<ImplicitUsings>disable</ImplicitUsings>
+		<Nullable>enable</Nullable>
+		<LangVersion>preview</LangVersion>
+		<OtherFlags>--checknulls+ --reflectionfree</OtherFlags>
+		<RuntimeIdentifier Condition="'$(RuntimeIdentifier)' == ''">$(NETCoreSdkRuntimeIdentifier)</RuntimeIdentifier>
+		<PublishAot>true</PublishAot>
+		<TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+	</PropertyGroup>
+
+	<ItemGroup>
+		<Compile Include="Domain.fs" />
+		<Compile Include="Config.fs" />
+		<Compile Include="Reporter.fs" />
+		<Compile Include="CloudflareClient.fs" />
+		<Compile Include="Upstream.fs" />
+		<Compile Include="ListManager.fs" />
+		<Compile Include="PolicyManager.fs" />
+		<Compile Include="BlocklistService.fs" />
+		<Compile Include="ConsoleRunner.fs" />
+		<Compile Include="Program.fs" />
+	</ItemGroup>
+
+</Project>
