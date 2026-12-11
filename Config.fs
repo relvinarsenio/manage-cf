@@ -11,8 +11,13 @@ open System.Text.Json.Nodes
 module Config =
     let private jsonOptions = JsonSerializerOptions(WriteIndented = true)
 
+    let private nonEmptyDir (path: string) =
+        match Path.GetDirectoryName(path) with
+        | null | "" -> "."
+        | dir -> dir
+
     let private writeJsonAtomically (path: string) (json: JsonNode) =
-        let dir = Path.GetDirectoryName(path) |> Option.ofObj |> Option.defaultValue "."
+        let dir = nonEmptyDir path
         Directory.CreateDirectory(dir) |> ignore
         let tmp = path + ".tmp"
         File.WriteAllText(tmp, json.ToJsonString(jsonOptions) + "\n", Encoding.UTF8)
@@ -22,29 +27,77 @@ module Config =
         let appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData)
         Path.Combine(appData, "manage-cf", "config.json")
 
-    let configPath () =
+    let private normalizeSeparators (path: string) =
+        path.Replace(Path.AltDirectorySeparatorChar, Path.DirectorySeparatorChar)
+
+    type private HomeExpansion =
+        | BareTilde
+        | TildeRelative of rest: string
+        | TildeUser of user: string * rest: string
+        | NoTilde of path: string
+
+    module private HomeExpansion =
+        let parse (sep: char) (path: string) : HomeExpansion =
+            let trimRest (s: string) =
+                s.TrimStart(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+            let tildeSep = $"~{sep}"
+
+            match path with
+            | "~" -> BareTilde
+            | _ when path.StartsWith(tildeSep, StringComparison.Ordinal) ->
+                TildeRelative (trimRest (path.Substring(tildeSep.Length)))
+            | _ when path.StartsWith("~", StringComparison.Ordinal) ->
+                match path.Substring(1).Split(sep, 2) with
+                | [| user |] -> TildeUser (user, "")
+                | [| user; rest |] -> TildeUser (user, trimRest rest)
+                | _ -> NoTilde path
+            | literal -> NoTilde literal
+
+        let resolve (home: string) (currentUser: string) (expansion: HomeExpansion) : string =
+            let join (rest: string) =
+                match rest with
+                | "" -> home
+                | _ when Path.IsPathRooted rest ->
+                    raise (InvalidOperationException(
+                        $"Path '{rest}' terdeteksi absolut setelah ekspansi '~'; " +
+                        "kemungkinan CF_MANAGER_CONFIG salah ketik. " +
+                        "Gunakan path relatif setelah '~', misal '~/config.json'."))
+                | _ -> Path.Combine(home, rest)
+
+            match expansion with
+            | BareTilde -> home
+            | TildeRelative rest -> join rest
+            | TildeUser (user, rest)
+                when String.Equals(user, currentUser, StringComparison.OrdinalIgnoreCase) -> join rest
+            | TildeUser (user, _) ->
+                raise (InvalidOperationException(
+                    $"Ekspansi '~{user}' tidak didukung di .NET " +
+                    $"(hanya '~' dan '~{currentUser}'). " +
+                    "Gunakan path absolut untuk CF_MANAGER_CONFIG."))
+            | NoTilde path -> path
+
+    let private expandHome (raw: string) : string =
         let sep = Path.DirectorySeparatorChar
+        let home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)
+        let currentUser = Environment.UserName
+        raw
+        |> normalizeSeparators
+        |> HomeExpansion.parse sep
+        |> HomeExpansion.resolve home currentUser
+
+    let configPath () =
         let custom =
             Environment.GetEnvironmentVariable("CF_MANAGER_CONFIG")
             |> Option.ofObj
             |> Option.defaultValue ""
-            |> _.Trim().Replace(Path.AltDirectorySeparatorChar, sep)
-        let home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)
-        let homeUser = "~" + Environment.UserName
-
+            |> _.Trim()
         match custom with
         | "" -> defaultConfigPath ()
-        | "~" -> home
-        | path when path = homeUser -> home
-        | path when path.StartsWith($"~{sep}", StringComparison.Ordinal) -> Path.Combine(home, path.Substring(2))
-        | path when path.StartsWith($"{homeUser}{sep}", StringComparison.Ordinal) ->
-            Path.Combine(home, path.Substring(homeUser.Length + 1))
-        | path -> path
-        |> _.Replace(Path.AltDirectorySeparatorChar, sep)
+        | value -> expandHome value
 
     let integrityAuditStatePath () =
         let path = configPath ()
-        let dir = Path.GetDirectoryName(path) |> Option.ofObj |> Option.defaultValue "."
+        let dir = nonEmptyDir path
         let name = Path.GetFileName(path)
         Path.Combine(dir, $"{name}.audit.json")
 
@@ -166,6 +219,13 @@ module Config =
         | true, value -> Some value
         | false, _ -> None
 
+    let private readPrecedence (raw: JsonObject) (defaults: Settings) =
+        if not (raw.ContainsKey("rule_precedence")) then
+            defaults.RulePrecedence
+        else
+            JsonNodeHelpers.tryGetProp raw "rule_precedence"
+            |> Option.bind (fun node -> parsePrecedence (node.ToString()))
+
     let private loadSettingsFile (path: string) : Settings =
         let rawNode =
             try
@@ -188,7 +248,8 @@ module Config =
             let getInt name fallback = readValue raw name fallback asInt
 
             let prefix = validatePrefix (getString "list_prefix" defaults.ListPrefix)
-            let auto = getBool "rule_name_auto" true
+            let auto = getBool "rule_name_auto" defaults.RuleNameAuto
+
             let storedRule = (getString "rule_name" (Helpers.autoRuleName prefix)).Trim()
             let ruleName =
                 if auto then Helpers.autoRuleName prefix
@@ -196,11 +257,7 @@ module Config =
                     invalidValue "Nama firewall policy tidak boleh kosong saat rule_name_auto=false."
                 else storedRule
 
-            // null atau tidak ada berarti precedence otomatis.
-            let precedence =
-                JsonNodeHelpers.tryGetProp raw "rule_precedence"
-                |> Option.map (fun node -> parsePrecedence (node.ToString()))
-                |> Option.flatten
+            let precedence = readPrecedence raw defaults
 
             let shardCount = getInt "shard_count" defaults.ShardCount
             let maxWorkers = getInt "max_workers" defaults.MaxWorkers
@@ -215,7 +272,7 @@ module Config =
               RulePrecedence = precedence
               MinimumDomains = parsePositiveInt (string minimumDomains) "Minimum domain" None
               MinRetentionRatio = parseRatio (ratio.ToString(CultureInfo.InvariantCulture))
-              StrictVerify = getBool "strict_verify" false
+              StrictVerify = getBool "strict_verify" defaults.StrictVerify
               RuleNameAuto = auto }
         with
         | (:? ArgumentException | :? InvalidOperationException | :? FormatException) as ex ->

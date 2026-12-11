@@ -15,14 +15,15 @@ type ConsoleRunner(config: RuntimeConfig) =
         json.ToJsonString(jsonOptions)
 
     let log (message: string) (level: LogLevel) =
-        Console.WriteLine($"[{level.AsString.ToUpperInvariant()}] {message}")
+        Console.Error.WriteLine($"[{level.AsString.ToUpperInvariant()}] {message}")
 
     member _.ConfirmDelete(assumeYes: bool) =
         match assumeYes with
         | true -> true
         | false ->
             let expected = $"DELETE {config.Settings.ListPrefix}"
-            Console.Write($"Ketik persis '{expected}': ")
+            Console.Error.Write($"Ketik persis '{expected}': ")
+            Console.Error.Flush()
             let answer = (Console.ReadLine() |> Option.ofObj |> Option.defaultValue "").Trim()
             answer = expected
 
@@ -66,7 +67,7 @@ type ConsoleRunner(config: RuntimeConfig) =
         task {
             match this.ConfirmDelete(assumeYes) with
             | false ->
-                Console.WriteLine("Dibatalkan.")
+                Console.Error.WriteLine("Dibatalkan.")
                 return 0
             | true ->
                 let! result = service.DeleteAllAsync()

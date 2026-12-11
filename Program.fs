@@ -34,8 +34,9 @@ module Program =
         | [ "config"; "--show" ], _, _ -> Result.Ok ShowConfig
         | [ "config"; "--init" ], _, _ -> Result.Ok InitializeConfig
         | [ "config"; "--edit" ], _, _ -> Result.Ok ConfigureSettings
-        | "config" :: option :: _, _, _ ->
-            Result.Error $"Opsi config tidak valid: '{option}'. Jalankan 'manage-cf config --help' untuk bantuan."
+        | "config" :: extra, _, _ when not extra.IsEmpty ->
+            let args = String.Join(" ", extra)
+            Result.Error $"Argumen config tidak valid: '{args}'. Jalankan 'manage-cf config --help' untuk bantuan."
         | [ "sync" ], _, _ -> Result.Ok(RunCommand(SyncCommand, false))
         | "sync" :: argument :: _, _, _ -> invalidArgument argument
         | [ "status" ], _, _ -> Result.Ok(RunCommand(StatusCommand, false))
