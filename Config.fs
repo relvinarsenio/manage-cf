@@ -72,10 +72,10 @@ module Config =
         Convert.ToHexString(hash).ToLowerInvariant().Substring(0, 24)
 
     let private tryParseAuditTimestamp (node: JsonNode) =
-        try Some(node.GetValue<float>())
+        try Some(LanguagePrimitives.FloatWithMeasure<seconds>(node.GetValue<float>()))
         with :? InvalidOperationException ->
             match Double.TryParse(node.ToString(), NumberStyles.Float, CultureInfo.InvariantCulture) with
-            | true, timestamp -> Some timestamp
+            | true, timestamp -> Some(LanguagePrimitives.FloatWithMeasure<seconds>(timestamp))
             | false, _ -> None
 
     let private tryGetAuditTimestamp (node: JsonNode) (config: RuntimeConfig) =
@@ -85,7 +85,7 @@ module Config =
             |> Option.bind tryParseAuditTimestamp
         | _ -> None
 
-    let loadIntegrityAuditTimestamp (config: RuntimeConfig) : float option =
+    let loadIntegrityAuditTimestamp (config: RuntimeConfig) : float<seconds> option =
         let path = integrityAuditStatePath ()
         if not (File.Exists(path)) then None
         else
@@ -106,8 +106,11 @@ module Config =
             with
             | :? IOException | :? UnauthorizedAccessException | :? JsonException -> JsonObject()
 
-        let epochSeconds = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() |> float |> fun ms -> ms / 1000.0
-        state[integrityAuditKey config] <- JsonValue.Create(epochSeconds)
+        let epochSeconds =
+            DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+            |> float
+            |> fun milliseconds -> LanguagePrimitives.FloatWithMeasure<seconds>(milliseconds / 1000.0)
+        state[integrityAuditKey config] <- JsonValue.Create(float epochSeconds)
 
         let dir = Path.GetDirectoryName(path) |> Option.ofObj |> Option.defaultValue "."
         Directory.CreateDirectory(dir) |> ignore

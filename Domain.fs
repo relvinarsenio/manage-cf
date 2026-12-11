@@ -9,6 +9,15 @@ open System.Text.Json.Serialization
 open System.Text.RegularExpressions
 open System.Threading.Tasks
 
+[<Measure>]
+type seconds
+
+[<Measure>]
+type domains
+
+[<Measure>]
+type gatewayLists
+
 module Formatting =
     let number (value: int) = value.ToString("N0", CultureInfo.CurrentCulture)
     let percent (value: float) = value.ToString("P0", CultureInfo.CurrentCulture)
@@ -20,8 +29,8 @@ module Constants =
     [<Literal>]
     let ApiBase = "https://api.cloudflare.com/client/v4"
 
-    let RequestTimeout = TimeSpan.FromSeconds(90.0)
-    let ConnectTimeout = TimeSpan.FromSeconds(10.0)
+    let RequestTimeout = 90.0<seconds>
+    let ConnectTimeout = 10.0<seconds>
 
     [<Literal>]
     let ListItemsPerPage = 1000
@@ -32,8 +41,7 @@ module Constants =
     [<Literal>]
     let MaxGatewayLists = 100
 
-    [<Literal>]
-    let IntegrityAuditIntervalSeconds = 86400.0 // 24 * 60 * 60
+    let IntegrityAuditInterval = 86400.0<seconds>
 
     // Jumlah shard dikunci selamanya. Mengubahnya setelah dipakai akan membuat
     // seluruh shard ditulis ulang dan ekspresi policy berubah.

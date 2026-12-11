@@ -13,26 +13,29 @@ type UpstreamProvider(config: RuntimeConfig, reporter: IReporter, ?httpClient: H
         | None ->
             let handler =
                 new SocketsHttpHandler(
-                    ConnectTimeout = Constants.ConnectTimeout,
+                    ConnectTimeout = TimeSpan.FromSeconds(float Constants.ConnectTimeout),
                     AllowAutoRedirect = true
                 )
             let c = new HttpClient(handler, disposeHandler = true)
-            c.Timeout <- Constants.RequestTimeout
+            c.Timeout <- TimeSpan.FromSeconds(float Constants.RequestTimeout)
             c
 
     member _.ValidateDomainCount(domains: string list, previousTotal: int) =
         let settings = config.Settings
-        let currentTotal = domains.Length
+        let currentTotal = LanguagePrimitives.Int32WithMeasure<domains>(domains.Length)
+        let minimumDomains = LanguagePrimitives.Int32WithMeasure<domains>(settings.MinimumDomains)
+        let previousDomainCount = LanguagePrimitives.Int32WithMeasure<domains>(previousTotal)
 
-        if currentTotal < settings.MinimumDomains then
+        if currentTotal < minimumDomains then
             raise (UpstreamException(
-                $"Hanya ditemukan {currentTotal} domain. Batas aman {settings.MinimumDomains}; sinkronisasi dibatalkan."))
+                $"Hanya ditemukan {int currentTotal} domain. Batas aman {int minimumDomains}; sinkronisasi dibatalkan."))
 
-        let minimumRetained = float previousTotal * settings.MinRetentionRatio
-        match previousTotal > 0 && float currentTotal < minimumRetained with
+        let minimumRetained: float<domains> = float previousDomainCount * 1.0<domains> * settings.MinRetentionRatio
+        let currentTotalAsFloat: float<domains> = float currentTotal * 1.0<domains>
+        match previousDomainCount > 0<domains> && currentTotalAsFloat < minimumRetained with
         | true ->
             raise (UpstreamException(
-                $"Upstream turun drastis: {Formatting.number currentTotal} vs {Formatting.number previousTotal} sebelumnya (< {Formatting.percent settings.MinRetentionRatio}). " +
+                $"Upstream turun drastis: {Formatting.number (int currentTotal)} vs {Formatting.number previousTotal} sebelumnya (< {Formatting.percent settings.MinRetentionRatio}). " +
                 "Sinkronisasi dibatalkan untuk mencegah penghapusan massal."))
         | false -> ()
 

@@ -177,19 +177,19 @@ type CloudflareGatewayClient(config: RuntimeConfig) =
     let handler =
         new SocketsHttpHandler(
             MaxConnectionsPerServer = max 1 config.Settings.MaxWorkers,
-            ConnectTimeout = Constants.ConnectTimeout,
+            ConnectTimeout = TimeSpan.FromSeconds(float Constants.ConnectTimeout),
             PooledConnectionLifetime = TimeSpan.FromMinutes(5.0)
         )
 
     let httpClient =
         let client = new HttpClient(handler, disposeHandler = true)
-        client.Timeout <- Constants.RequestTimeout
+        client.Timeout <- TimeSpan.FromSeconds(float Constants.RequestTimeout)
         client.DefaultRequestHeaders.Authorization <- AuthenticationHeaderValue("Bearer", config.ApiToken)
         client.DefaultRequestHeaders.Accept.Add(MediaTypeWithQualityHeaderValue("application/json"))
         client.DefaultRequestHeaders.UserAgent.ParseAdd("cf-blocklist-studio/1.1")
         client
 
-    static member RetryDelay(response: HttpResponseMessage, attempt: int) : float option =
+    static member RetryDelay(response: HttpResponseMessage, attempt: int) : float<seconds> option =
         let code = int response.StatusCode
         let retryable = code = 429 || code >= 500
         let mutable vals: IEnumerable<string> = Seq.empty
@@ -200,8 +200,8 @@ type CloudflareGatewayClient(config: RuntimeConfig) =
             | false -> ""
 
         match retryable, attempt < Constants.MaxRetries, Double.TryParse(retryAfterStr, NumberStyles.Float, CultureInfo.InvariantCulture) with
-        | true, true, (true, seconds) -> Some(max seconds 1.0)
-        | true, true, (false, _) -> Some(Math.Pow(2.0, float (attempt - 1)))
+        | true, true, (true, seconds) -> Some(max (LanguagePrimitives.FloatWithMeasure<seconds>(seconds)) 1.0<seconds>)
+        | true, true, (false, _) -> Some(Math.Pow(2.0, float (attempt - 1)) * 1.0<seconds>)
         | _ -> None
 
     static member ParseResponse(statusCode: HttpStatusCode, isSuccess: bool, rawText: string, method: string, url: string) : JsonObject =
@@ -268,7 +268,8 @@ type CloudflareGatewayClient(config: RuntimeConfig) =
         task {
             match GatewayHttpMethod.isRetryable method, attempt < Constants.MaxRetries, method with
             | true, true, _ ->
-                do! Task.Delay(TimeSpan.FromSeconds(Math.Pow(2.0, float (attempt - 1))))
+                let delay = Math.Pow(2.0, float (attempt - 1)) * 1.0<seconds>
+                do! Task.Delay(TimeSpan.FromSeconds(float delay))
                 return attempt + 1
             | _, _, Post ->
                 return raise (CloudflareApiException(
@@ -302,7 +303,7 @@ type CloudflareGatewayClient(config: RuntimeConfig) =
 
             match delay with
             | Some seconds ->
-                do! Task.Delay(TimeSpan.FromSeconds(seconds))
+                do! Task.Delay(TimeSpan.FromSeconds(float seconds))
                 return None, attempt + 1
             | None ->
                 let! rawText = response.Content.ReadAsStringAsync()

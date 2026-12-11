@@ -51,17 +51,18 @@ type ListManager(config: RuntimeConfig, client: IListGateway, reporter: IReporte
 
     member private _.EnsureCapacityAsync(createCount: int) =
         task {
-            let listLimit = Constants.MaxGatewayLists
+            let listLimit = LanguagePrimitives.Int32WithMeasure<gatewayLists>(Constants.MaxGatewayLists)
 
             let! allLists = client.GetAllListsAsync()
-            let existingCount = allLists.Length
+            let existingCount = LanguagePrimitives.Int32WithMeasure<gatewayLists>(allLists.Length)
+            let createCount = LanguagePrimitives.Int32WithMeasure<gatewayLists>(createCount)
             let projectedCount = existingCount + createCount
             match projectedCount > listLimit with
             | true ->
                 raise (CloudflareApiException(
-                    $"Kuota Gateway Lists tidak mencukupi: saat ini ada {existingCount} list, " +
-                    $"sinkronisasi perlu membuat {createCount} list baru (total {projectedCount}), " +
-                    $"sedangkan batas maksimum {listLimit}. Tidak ada list yang dibuat atau dihapus."))
+                    $"Kuota Gateway Lists tidak mencukupi: saat ini ada {int existingCount} list, " +
+                    $"sinkronisasi perlu membuat {int createCount} list baru (total {int projectedCount}), " +
+                    $"sedangkan batas maksimum {int listLimit}. Tidak ada list yang dibuat atau dihapus."))
             | false -> return ()
         }
 
@@ -274,8 +275,11 @@ type ListManager(config: RuntimeConfig, client: IListGateway, reporter: IReporte
             match config.Settings.StrictVerify, Config.loadIntegrityAuditTimestamp config with
             | true, _ | false, None -> true
             | false, Some lastAudit ->
-                let now = float (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()) / 1000.0
-                now - lastAudit >= Constants.IntegrityAuditIntervalSeconds
+                let now: float<seconds> =
+                    DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+                    |> float
+                    |> fun milliseconds -> LanguagePrimitives.FloatWithMeasure<seconds>(milliseconds / 1000.0)
+                now - lastAudit >= Constants.IntegrityAuditInterval
 
         member _.MarkIntegrityAuditComplete() =
             Config.saveIntegrityAuditTimestamp config
