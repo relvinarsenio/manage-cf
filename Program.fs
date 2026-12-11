@@ -81,13 +81,22 @@ module Program =
         |> String.concat Environment.NewLine
         |> Console.WriteLine
 
-    let private runCommand (command: ApplicationCommand) (assumeYes: bool) =
+    let private runWithErrorCode (action: unit -> int) =
         try
-            let config = Config.loadRuntimeConfig ()
-            ConsoleRunner(config).RunAsync(command, assumeYes).GetAwaiter().GetResult()
+            action ()
         with ex ->
             Console.Error.WriteLine($"ERROR: {ex.Message}")
             1
+
+    let private runCommand (command: ApplicationCommand) (assumeYes: bool) =
+        runWithErrorCode (fun () ->
+            let config = Config.loadRuntimeConfig ()
+            ConsoleRunner(config).RunAsync(command, assumeYes).GetAwaiter().GetResult())
+
+    let private runConfigAction (action: unit -> unit) =
+        runWithErrorCode (fun () ->
+            action ()
+            0)
 
     let private configureSettings () =
         if Console.IsInputRedirected then
@@ -154,25 +163,7 @@ module Program =
         | Result.Ok ShowConfigHelp ->
             printConfigHelp ()
             0
-        | Result.Ok ShowConfig ->
-            try
-                Config.showSettings ()
-                0
-            with ex ->
-                Console.Error.WriteLine($"ERROR: {ex.Message}")
-                1
-        | Result.Ok InitializeConfig ->
-            try
-                Config.initializeConfig ()
-                0
-            with ex ->
-                Console.Error.WriteLine($"ERROR: {ex.Message}")
-                1
-        | Result.Ok ConfigureSettings ->
-            try
-                configureSettings ()
-                0
-            with ex ->
-                Console.Error.WriteLine($"ERROR: {ex.Message}")
-                1
+        | Result.Ok ShowConfig -> runConfigAction Config.showSettings
+        | Result.Ok InitializeConfig -> runConfigAction Config.initializeConfig
+        | Result.Ok ConfigureSettings -> runConfigAction configureSettings
         | Result.Ok(RunCommand(command, assumeYes)) -> runCommand command assumeYes

@@ -12,13 +12,7 @@ open System.Text.Json.Nodes
 open System.Threading.Tasks
 
 module private JsonHelpers =
-    let tryGetProp (obj: JsonObject) (prop: string) : JsonNode option =
-        let mutable node: JsonNode | null = null
-        let found = obj.TryGetPropertyValue(prop, &node)
-        match node with
-        | null -> None
-        | value when found -> Some value
-        | _ -> None
+    let tryGetProp = JsonNodeHelpers.tryGetProp
 
     let private elementString (element: JsonElement) =
         match element.ValueKind with
@@ -122,6 +116,28 @@ module private JsonHelpers =
           DeletedAt = getStringOption obj "deleted_at"
           RuleSettings = ruleSettings }
 
+    let parseResultObject (body: JsonObject) (errorMessage: string) =
+        match tryGetProp body "result" with
+        | Some (:? JsonObject as obj) -> obj
+        | _ -> raise (CloudflareApiException(errorMessage))
+
+    let mapResultAsync (parser: JsonObject -> 'T) (errorMessage: string) (response: Task<JsonObject>) : Task<'T> =
+        response
+        |> Task.map (fun body -> parseResultObject body errorMessage |> parser)
+
+    let serializeDomainListPayload (name: string) (domains: string list) (description: string) (listType: string option) =
+        let payload = JsonObject()
+        payload["name"] <- JsonValue.Create(name)
+        listType |> Option.iter (fun value -> payload["type"] <- JsonValue.Create(value))
+        payload["description"] <- JsonValue.Create(description)
+        let items = JsonArray()
+        for domain in domains do
+            let item = JsonObject()
+            item["value"] <- JsonValue.Create(domain)
+            items.Add(item)
+        payload["items"] <- items
+        payload.ToJsonString()
+
     let serializeRulePayload (payload: GatewayRulePayload) =
         let obj = JsonObject()
         obj["name"] <- JsonValue.Create(payload.Name)
@@ -189,6 +205,9 @@ type CloudflareGatewayClient(config: RuntimeConfig) =
         client.DefaultRequestHeaders.UserAgent.ParseAdd("cf-blocklist-studio/1.1")
         client
 
+    static member private ExponentialBackoff(attempt: int) : float<seconds> =
+        Math.Pow(2.0, float (attempt - 1)) * 1.0<seconds>
+
     static member RetryDelay(response: HttpResponseMessage, attempt: int) : float<seconds> option =
         let code = int response.StatusCode
         let retryable = code = 429 || code >= 500
@@ -201,7 +220,7 @@ type CloudflareGatewayClient(config: RuntimeConfig) =
 
         match retryable, attempt < Constants.MaxRetries, Double.TryParse(retryAfterStr, NumberStyles.Float, CultureInfo.InvariantCulture) with
         | true, true, (true, seconds) -> Some(max (LanguagePrimitives.FloatWithMeasure<seconds>(seconds)) 1.0<seconds>)
-        | true, true, (false, _) -> Some(Math.Pow(2.0, float (attempt - 1)) * 1.0<seconds>)
+        | true, true, (false, _) -> Some(CloudflareGatewayClient.ExponentialBackoff(attempt))
         | _ -> None
 
     static member ParseResponse(statusCode: HttpStatusCode, isSuccess: bool, rawText: string, method: string, url: string) : JsonObject =
@@ -268,7 +287,7 @@ type CloudflareGatewayClient(config: RuntimeConfig) =
         task {
             match GatewayHttpMethod.isRetryable method, attempt < Constants.MaxRetries, method with
             | true, true, _ ->
-                let delay = Math.Pow(2.0, float (attempt - 1)) * 1.0<seconds>
+                let delay = CloudflareGatewayClient.ExponentialBackoff(attempt)
                 do! Task.Delay(TimeSpan.FromSeconds(float delay))
                 return attempt + 1
             | _, _, Post ->
@@ -375,14 +394,19 @@ type CloudflareGatewayClient(config: RuntimeConfig) =
         this.RequestWithRetryAsync(method, url, jsonPayload, 1)
 
     member this.GetCollectionAsync(path: string, ?queryParams: (string * string) list) : Task<JsonObject list> =
-        task {
-            let! body =
-                match queryParams with
-                | Some qp -> this.RequestAsync(Get, path, queryParams = qp)
-                | None -> this.RequestAsync(Get, path)
+        let response =
+            match queryParams with
+            | Some qp -> this.RequestAsync(Get, path, queryParams = qp)
+            | None -> this.RequestAsync(Get, path)
 
-            return this.ParseResultArray(path, body)
-        }
+        response |> Task.map (fun body -> this.ParseResultArray(path, body))
+
+    member private this.GetGatewayListsAsync(queryParams: (string * string) list option) =
+        let response =
+            match queryParams with
+            | Some values -> this.GetCollectionAsync("/lists", queryParams = values)
+            | None -> this.GetCollectionAsync("/lists")
+        response |> Task.map (List.map JsonHelpers.parseGatewayList)
 
     member this.PaginateAsync(path: string, perPage: int) : Task<JsonObject list> =
         if perPage < 1 then
@@ -403,99 +427,47 @@ type CloudflareGatewayClient(config: RuntimeConfig) =
         fetchPage 1 []
 
     interface IListGateway with
-        member this.GetAllListsAsync() =
-            task {
-                let! items = this.GetCollectionAsync("/lists")
-                return items |> List.map JsonHelpers.parseGatewayList
-            }
+        member this.GetAllListsAsync() = this.GetGatewayListsAsync None
 
         member this.GetDomainListsAsync() =
-            task {
-                let! items = this.GetCollectionAsync("/lists", queryParams = [ ("filter", "type:DOMAIN") ])
-                return items |> List.map JsonHelpers.parseGatewayList
-            }
+            this.GetGatewayListsAsync(Some [ ("filter", "type:DOMAIN") ])
 
         member this.GetListItemsAsync(listId) =
-            task {
-                let! items = this.PaginateAsync($"/lists/{listId}/items", Constants.ListItemsPerPage)
-                return
-                    items
-                    |> List.choose (fun obj -> JsonHelpers.getStringOption obj "value")
-            }
+            this.PaginateAsync($"/lists/{listId}/items", Constants.ListItemsPerPage)
+            |> Task.map (List.choose (fun obj -> JsonHelpers.getStringOption obj "value"))
 
         member this.CreateDomainListAsync(name, domains, description) =
-            task {
-                let payload = JsonObject()
-                payload["name"] <- JsonValue.Create(name)
-                payload["type"] <- JsonValue.Create("DOMAIN")
-                payload["description"] <- JsonValue.Create(description)
-                let arr = JsonArray()
-                for d in domains do
-                    let item = JsonObject()
-                    item["value"] <- JsonValue.Create(d)
-                    arr.Add(item)
-                payload["items"] <- arr
-
-                let! body = this.RequestAsync(Post, "/lists", jsonPayload = payload.ToJsonString())
-                match JsonHelpers.tryGetProp body "result" with
-                | Some (:? JsonObject as obj) -> return JsonHelpers.parseGatewayList obj
-                | _ -> return raise (CloudflareApiException($"Create list '{name}' tidak valid."))
-            }
+            let json = JsonHelpers.serializeDomainListPayload name domains description (Some "DOMAIN")
+            this.RequestAsync(Post, "/lists", jsonPayload = json)
+            |> JsonHelpers.mapResultAsync JsonHelpers.parseGatewayList $"Create list '{name}' tidak valid."
 
         member this.ReplaceDomainListAsync(listId, name, domains, description) =
-            task {
-                let payload = JsonObject()
-                payload["name"] <- JsonValue.Create(name)
-                payload["description"] <- JsonValue.Create(description)
-                let arr = JsonArray()
-                for d in domains do
-                    let item = JsonObject()
-                    item["value"] <- JsonValue.Create(d)
-                    arr.Add(item)
-                payload["items"] <- arr
-
-                let! body = this.RequestAsync(Put, $"/lists/{listId}", jsonPayload = payload.ToJsonString())
-                match JsonHelpers.tryGetProp body "result" with
-                | Some (:? JsonObject as obj) -> return JsonHelpers.parseGatewayList obj
-                | _ -> return raise (CloudflareApiException($"Update list '{name}' tidak valid."))
-            }
+            let json = JsonHelpers.serializeDomainListPayload name domains description None
+            this.RequestAsync(Put, $"/lists/{listId}", jsonPayload = json)
+            |> JsonHelpers.mapResultAsync JsonHelpers.parseGatewayList $"Update list '{name}' tidak valid."
 
         member this.DeleteListAsync(listId) =
-            task {
-                let! _ = this.RequestAsync(Delete, $"/lists/{listId}")
-                return ()
-            }
+            this.RequestAsync(Delete, $"/lists/{listId}")
+            |> Task.map ignore
 
     interface IPolicyGateway with
         member this.GetAllRulesAsync() =
-            task {
-                let! items = this.GetCollectionAsync("/rules")
-                return items |> List.map JsonHelpers.parseGatewayRule
-            }
+            this.GetCollectionAsync("/rules")
+            |> Task.map (List.map JsonHelpers.parseGatewayRule)
 
         member this.CreateRuleAsync(payload) =
-            task {
-                let json = JsonHelpers.serializeRulePayload payload
-                let! body = this.RequestAsync(Post, "/rules", jsonPayload = json)
-                match JsonHelpers.tryGetProp body "result" with
-                | Some (:? JsonObject as obj) -> return JsonHelpers.parseGatewayRule obj
-                | _ -> return raise (CloudflareApiException("Create policy tidak valid."))
-            }
+            let json = JsonHelpers.serializeRulePayload payload
+            this.RequestAsync(Post, "/rules", jsonPayload = json)
+            |> JsonHelpers.mapResultAsync JsonHelpers.parseGatewayRule "Create policy tidak valid."
 
         member this.UpdateRuleAsync(ruleId, payload) =
-            task {
-                let json = JsonHelpers.serializeRulePayload payload
-                let! body = this.RequestAsync(Put, $"/rules/{ruleId}", jsonPayload = json)
-                match JsonHelpers.tryGetProp body "result" with
-                | Some (:? JsonObject as obj) -> return JsonHelpers.parseGatewayRule obj
-                | _ -> return raise (CloudflareApiException("Update policy tidak valid."))
-            }
+            let json = JsonHelpers.serializeRulePayload payload
+            this.RequestAsync(Put, $"/rules/{ruleId}", jsonPayload = json)
+            |> JsonHelpers.mapResultAsync JsonHelpers.parseGatewayRule "Update policy tidak valid."
 
         member this.DeleteRuleAsync(ruleId) =
-            task {
-                let! _ = this.RequestAsync(Delete, $"/rules/{ruleId}")
-                return ()
-            }
+            this.RequestAsync(Delete, $"/rules/{ruleId}")
+            |> Task.map ignore
 
     interface IDisposable with
         member _.Dispose() =

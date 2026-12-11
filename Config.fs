@@ -18,21 +18,18 @@ module Config =
     let private httpsRegex = Regex(@"^https://[^\s]+$", RegexOptions.Compiled)
     let private jsonOptions = JsonSerializerOptions(WriteIndented = true)
 
-    let private tryGetProp (obj: JsonObject) (name: string) : JsonNode option =
-        let mutable node: JsonNode | null = null
-        let found = obj.TryGetPropertyValue(name, &node)
-        match node with
-        | null -> None
-        | value when found -> Some value
-        | _ -> None
+    let private writeJsonAtomically (path: string) (json: JsonNode) =
+        let dir = Path.GetDirectoryName(path) |> Option.ofObj |> Option.defaultValue "."
+        Directory.CreateDirectory(dir) |> ignore
+        let tmp = path + ".tmp"
+        File.WriteAllText(tmp, json.ToJsonString(jsonOptions) + "\n", Encoding.UTF8)
+        File.Move(tmp, path, true)
 
     let private readField (obj: JsonObject) (name: string) =
-        let mutable node: JsonNode | null = null
-        let found = obj.TryGetPropertyValue(name, &node)
-        match found, Option.ofObj node with
-        | false, _ -> Missing
-        | true, None -> ExplicitNull
-        | true, Some value -> Present value
+        match JsonNodeHelpers.tryGetProp obj name with
+        | Some value -> Present value
+        | None when obj.ContainsKey(name) -> ExplicitNull
+        | None -> Missing
 
     let private defaultConfigPath () =
         let appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData)
@@ -81,42 +78,34 @@ module Config =
     let private tryGetAuditTimestamp (node: JsonNode) (config: RuntimeConfig) =
         match node with
         | :? JsonObject as state ->
-            tryGetProp state (integrityAuditKey config)
+            JsonNodeHelpers.tryGetProp state (integrityAuditKey config)
             |> Option.bind tryParseAuditTimestamp
         | _ -> None
 
+    let private loadAuditState (path: string) =
+        try
+            match JsonNode.Parse(File.ReadAllText(path, Encoding.UTF8)) with
+            | :? JsonObject as state -> state
+            | _ -> JsonObject()
+        with
+        | :? IOException | :? UnauthorizedAccessException | :? JsonException -> JsonObject()
+
     let loadIntegrityAuditTimestamp (config: RuntimeConfig) : float<seconds> option =
         let path = integrityAuditStatePath ()
-        if not (File.Exists(path)) then None
-        else
-            try
-                JsonNode.Parse(File.ReadAllText(path, Encoding.UTF8))
-                |> Option.ofObj
-                |> Option.bind (fun node -> tryGetAuditTimestamp node config)
-            with
-            | :? IOException | :? UnauthorizedAccessException | :? JsonException -> None
+        match File.Exists(path) with
+        | false -> None
+        | true -> loadAuditState path |> fun state -> tryGetAuditTimestamp state config
 
     let saveIntegrityAuditTimestamp (config: RuntimeConfig) =
         let path = integrityAuditStatePath ()
-        let state =
-            try
-                match JsonNode.Parse(File.ReadAllText(path, Encoding.UTF8)) with
-                | :? JsonObject as obj -> obj
-                | _ -> JsonObject()
-            with
-            | :? IOException | :? UnauthorizedAccessException | :? JsonException -> JsonObject()
+        let state = loadAuditState path
 
         let epochSeconds =
             DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
             |> float
             |> fun milliseconds -> LanguagePrimitives.FloatWithMeasure<seconds>(milliseconds / 1000.0)
         state[integrityAuditKey config] <- JsonValue.Create(float epochSeconds)
-
-        let dir = Path.GetDirectoryName(path) |> Option.ofObj |> Option.defaultValue "."
-        Directory.CreateDirectory(dir) |> ignore
-        let tmp = path + ".tmp"
-        File.WriteAllText(tmp, state.ToJsonString(jsonOptions) + "\n", Encoding.UTF8)
-        File.Move(tmp, path, true)
+        writeJsonAtomically path state
 
     let private invalidValue message = raise (ArgumentException(message))
 
@@ -303,8 +292,6 @@ module Config =
 
     let saveSettings (settings: Settings) =
         let path = configPath ()
-        let dir = Path.GetDirectoryName(path) |> Option.ofObj |> Option.defaultValue "."
-        Directory.CreateDirectory(dir) |> ignore
         let obj = JsonObject()
         obj["list_prefix"] <- JsonValue.Create(settings.ListPrefix)
         obj["rule_name"] <- JsonValue.Create(settings.RuleName)
@@ -319,10 +306,7 @@ module Config =
         obj["min_retention_ratio"] <- JsonValue.Create(settings.MinRetentionRatio)
         obj["strict_verify"] <- JsonValue.Create(settings.StrictVerify)
         obj["rule_name_auto"] <- JsonValue.Create(settings.RuleNameAuto)
-
-        let tmp = path + ".tmp"
-        File.WriteAllText(tmp, obj.ToJsonString(jsonOptions) + "\n", Encoding.UTF8)
-        File.Move(tmp, path, true)
+        writeJsonAtomically path obj
 
     let initializeConfig () =
         let path = configPath ()

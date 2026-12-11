@@ -5,9 +5,19 @@ open System.Collections.Generic
 open System.Globalization
 open System.Security.Cryptography
 open System.Text
+open System.Text.Json.Nodes
 open System.Text.Json.Serialization
 open System.Text.RegularExpressions
 open System.Threading.Tasks
+
+module JsonNodeHelpers =
+    let tryGetProp (obj: JsonObject) (name: string) : JsonNode option =
+        let mutable node: JsonNode | null = null
+        let found = obj.TryGetPropertyValue(name, &node)
+        match node with
+        | null -> None
+        | value when found -> Some value
+        | _ -> None
 
 [<Measure>]
 type seconds

@@ -33,6 +33,11 @@ type private DiscoveredResource =
     | Conflict of string
 
 type ListManager(config: RuntimeConfig, client: IListGateway, reporter: IReporter) =
+    let normalizeRemoteItems (items: string list) =
+        items
+        |> Seq.map (fun value -> value.ToLowerInvariant().TrimEnd('.'))
+        |> Set.ofSeq
+
     member _.ManagedListPattern() =
         let prefix = Regex.Escape(config.Settings.ListPrefix)
         Regex($@"^(?:{prefix}|{prefix}-\d+)$", RegexOptions.Compiled)
@@ -72,15 +77,11 @@ type ListManager(config: RuntimeConfig, client: IListGateway, reporter: IReporte
         | _ -> this.EnsureCapacityAsync(createCount)
 
     member _.AuditOneListAsync(name: string, remoteList: GatewayList, expectedDomains: string list) =
-        task {
-            let! items = client.GetListItemsAsync(remoteList.Id)
-            let remote =
-                items
-                |> Seq.map (fun v -> v.ToLowerInvariant().TrimEnd('.'))
-                |> Set.ofSeq
+        client.GetListItemsAsync(remoteList.Id)
+        |> Task.map (fun items ->
+            let remote = normalizeRemoteItems items
             let expected = Set.ofList expectedDomains
-            return name, (remote = expected)
-        }
+            name, (remote = expected))
 
     member private _.TryCreateAuditTask(auditAll: bool, existingByName: Map<string, GatewayList>, index: int, bucket: string list) =
         let name = config.Settings.ListPrefix + "-" + index.ToString("D3", CultureInfo.InvariantCulture)
@@ -209,25 +210,21 @@ type ListManager(config: RuntimeConfig, client: IListGateway, reporter: IReporte
         }
 
     member _.VerifyOneListAsync(remoteList: GatewayList, expectedDomains: string list) : Task<string> =
-        task {
-            let! items = client.GetListItemsAsync(remoteList.Id)
-            let remote =
-                items
-                |> Seq.map (fun v -> v.ToLowerInvariant().TrimEnd('.'))
-                |> Set.ofSeq
+        client.GetListItemsAsync(remoteList.Id)
+        |> Task.map (fun items ->
+            let remote = normalizeRemoteItems items
             let expected = Set.ofList expectedDomains
             let missing = Set.difference expected remote
             let stale = Set.difference remote expected
             match missing.IsEmpty && stale.IsEmpty with
-            | true -> return $"VERIFY {remoteList.Name}: {Formatting.number remote.Count}"
+            | true -> $"VERIFY {remoteList.Name}: {Formatting.number remote.Count}"
             | false ->
                 let missingPreview = missing |> Seq.truncate 5 |> String.concat ", "
                 let stalePreview = stale |> Seq.truncate 5 |> String.concat ", "
-                return raise (CloudflareApiException(
+                raise (CloudflareApiException(
                     $"Verifikasi '{remoteList.Name}' gagal: " +
                     $"missing={missing.Count}, stale={stale.Count}, " +
-                    $"missing_preview=[{missingPreview}], stale_preview=[{stalePreview}]"))
-        }
+                    $"missing_preview=[{missingPreview}], stale_preview=[{stalePreview}]")))
 
     member _.DeleteOneListAsync(item: GatewayList) : Task<string> =
         task {

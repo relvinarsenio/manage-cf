@@ -50,29 +50,38 @@ type PolicyManager(config: RuntimeConfig, client: IPolicyGateway, reporter: IRep
             return saved, changed
         }
 
-    static member IsCurrent(current: GatewayRule, desired: GatewayRulePayload) =
-        let currentBlockPage, currentBlockReason =
-            match current.RuleSettings with
-            | Some rs -> rs.BlockPageEnabled, rs.BlockReason
-            | None -> false, ""
+    static member private RuleMismatches(current: GatewayRule, desired: GatewayRulePayload, expectedPrecedence: int option) =
+        let ruleSettingsMatch =
+            current.RuleSettings
+            |> Option.exists (fun settings ->
+                settings.BlockPageEnabled = desired.RuleSettings.BlockPageEnabled
+                && settings.BlockReason = desired.RuleSettings.BlockReason)
 
-        let matchesBase =
-            current.Name = desired.Name
-            && current.Description = desired.Description
-            && current.Action = desired.Action
-            && current.Enabled
-            && current.Filters = desired.Filters
-            && Helpers.normalizeExpression current.Traffic = Helpers.normalizeExpression desired.Traffic
-            && currentBlockPage
-            && currentBlockReason = desired.RuleSettings.BlockReason
+        let trafficMatches =
+            String.Equals(
+                Helpers.normalizeExpression current.Traffic,
+                Helpers.normalizeExpression desired.Traffic,
+                StringComparison.Ordinal)
 
         let precedenceMatches =
-            match desired.Precedence, current.Precedence with
+            match expectedPrecedence, current.Precedence with
             | None, _ -> true
             | Some expected, Some actual -> expected = actual
             | Some _, None -> false
 
-        matchesBase && precedenceMatches
+        [ current.Name <> desired.Name, "name"
+          current.Description <> desired.Description, "description"
+          not (Helpers.hasManagedMarker current.Description), "ownership marker"
+          current.Enabled <> desired.Enabled, "enabled"
+          current.Action <> desired.Action, "action"
+          current.Filters <> desired.Filters, "DNS filter"
+          not ruleSettingsMatch, "block page atau block reason"
+          not precedenceMatches, "precedence"
+          not trafficMatches, "ekspresi traffic" ]
+        |> List.choose (fun (mismatch, field) -> if mismatch then Some field else None)
+
+    static member IsCurrent(current: GatewayRule, desired: GatewayRulePayload) =
+        PolicyManager.RuleMismatches(current, desired, desired.Precedence).IsEmpty
 
     interface IManagedPolicyOperations with
         member _.GetManagedRulesAsync() =
@@ -129,31 +138,8 @@ type PolicyManager(config: RuntimeConfig, client: IPolicyGateway, reporter: IRep
                     |> Seq.map (fun m -> m.Groups[1].Value)
                     |> Set.ofSeq
 
-                let ruleSettingsMatch =
-                    rule.RuleSettings
-                    |> Option.exists (fun settings ->
-                        settings.BlockPageEnabled
-                        && settings.BlockReason = expected.RuleSettings.BlockReason)
-
-                let precedenceMatches =
-                    match config.Settings.RulePrecedence, rule.Precedence with
-                    | None, _ -> true
-                    | Some expectedPrecedence, Some actualPrecedence -> expectedPrecedence = actualPrecedence
-                    | Some _, None -> false
-
-                let actualTraffic = Helpers.normalizeExpression rule.Traffic
-                let expectedTraffic = Helpers.normalizeExpression expected.Traffic
-                let trafficMatches = String.Equals(actualTraffic, expectedTraffic, StringComparison.Ordinal)
-
                 let mismatches =
-                    [ not (Helpers.hasManagedMarker rule.Description), "ownership marker"
-                      not rule.Enabled, "enabled"
-                      rule.Action <> expected.Action, "action"
-                      rule.Filters <> expected.Filters, "DNS filter"
-                      not ruleSettingsMatch, "block page atau block reason"
-                      not precedenceMatches, "precedence"
-                      not trafficMatches, "ekspresi traffic" ]
-                    |> List.choose (fun (mismatch, field) -> if mismatch then Some field else None)
+                    PolicyManager.RuleMismatches(rule, expected, config.Settings.RulePrecedence)
 
                 if not mismatches.IsEmpty then
                     let mismatchList = String.concat ", " mismatches
