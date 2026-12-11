@@ -7,15 +7,8 @@ open System.Security.Cryptography
 open System.Text
 open System.Text.Json
 open System.Text.Json.Nodes
-open System.Text.RegularExpressions
 
 module Config =
-    type private JsonField =
-        | Missing
-        | ExplicitNull
-        | Present of JsonNode
-
-    let private httpsRegex = Regex(@"^https://[^\s]+$", RegexOptions.Compiled)
     let private jsonOptions = JsonSerializerOptions(WriteIndented = true)
 
     let private writeJsonAtomically (path: string) (json: JsonNode) =
@@ -25,37 +18,29 @@ module Config =
         File.WriteAllText(tmp, json.ToJsonString(jsonOptions) + "\n", Encoding.UTF8)
         File.Move(tmp, path, true)
 
-    let private readField (obj: JsonObject) (name: string) =
-        match JsonNodeHelpers.tryGetProp obj name with
-        | Some value -> Present value
-        | None when obj.ContainsKey(name) -> ExplicitNull
-        | None -> Missing
-
     let private defaultConfigPath () =
         let appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData)
         Path.Combine(appData, "manage-cf", "config.json")
 
     let configPath () =
-        let custom = Environment.GetEnvironmentVariable("CF_MANAGER_CONFIG") |> Option.ofObj |> Option.defaultValue ""
+        let sep = Path.DirectorySeparatorChar
+        let custom =
+            Environment.GetEnvironmentVariable("CF_MANAGER_CONFIG")
+            |> Option.ofObj
+            |> Option.defaultValue ""
+            |> _.Trim().Replace(Path.AltDirectorySeparatorChar, sep)
         let home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)
-        let homePrefix = "~" + Environment.UserName
-        let isHomeSeparator (character: char) =
-            character = Path.DirectorySeparatorChar || character = Path.AltDirectorySeparatorChar
-        let startsWithHomeSeparator (path: string) (prefix: string) =
-            path.Length > prefix.Length
-            && path.StartsWith(prefix, StringComparison.Ordinal)
-            && isHomeSeparator path[prefix.Length]
-        let expanded =
-            match custom.Trim() with
-            | "" -> defaultConfigPath ()
-            | "~" -> home
-            | path when path.Length > 1 && path[0] = '~' && isHomeSeparator path[1] ->
-                Path.Combine(home, path.Substring(2))
-            | path when path = homePrefix -> home
-            | path when startsWithHomeSeparator path homePrefix ->
-                Path.Combine(home, path.Substring(homePrefix.Length + 1))
-            | path -> path
-        expanded.Replace(Path.AltDirectorySeparatorChar, Path.DirectorySeparatorChar)
+        let homeUser = "~" + Environment.UserName
+
+        match custom with
+        | "" -> defaultConfigPath ()
+        | "~" -> home
+        | path when path = homeUser -> home
+        | path when path.StartsWith($"~{sep}", StringComparison.Ordinal) -> Path.Combine(home, path.Substring(2))
+        | path when path.StartsWith($"{homeUser}{sep}", StringComparison.Ordinal) ->
+            Path.Combine(home, path.Substring(homeUser.Length + 1))
+        | path -> path
+        |> _.Replace(Path.AltDirectorySeparatorChar, sep)
 
     let integrityAuditStatePath () =
         let path = configPath ()
@@ -69,11 +54,10 @@ module Config =
         Convert.ToHexString(hash).ToLowerInvariant().Substring(0, 24)
 
     let private tryParseAuditTimestamp (node: JsonNode) =
-        try Some(LanguagePrimitives.FloatWithMeasure<seconds>(node.GetValue<float>()))
-        with :? InvalidOperationException ->
-            match Double.TryParse(node.ToString(), NumberStyles.Float, CultureInfo.InvariantCulture) with
-            | true, timestamp -> Some(LanguagePrimitives.FloatWithMeasure<seconds>(timestamp))
-            | false, _ -> None
+        if node.GetValueKind() = JsonValueKind.Number then
+            Some(LanguagePrimitives.FloatWithMeasure<seconds>(node.GetValue<float>()))
+        else
+            None
 
     let private tryGetAuditTimestamp (node: JsonNode) (config: RuntimeConfig) =
         match node with
@@ -121,9 +105,9 @@ module Config =
 
     let validateUrl (value: string) =
         let v = value.Trim()
-        if not (httpsRegex.IsMatch(v)) then
-            invalidValue "Upstream harus berupa URL HTTPS yang valid."
-        v
+        match Uri.TryCreate(v, UriKind.Absolute) with
+        | true, NonNull uri when uri.Scheme = Uri.UriSchemeHttps -> v
+        | _ -> invalidValue "Upstream harus berupa URL HTTPS yang valid."
 
     let parsePositiveInt (value: string) (label: string) (maximum: int option) =
         match Int32.TryParse(value.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture), maximum with
@@ -142,35 +126,10 @@ module Config =
             invalidValue "Rasio retensi harus antara 0.1 dan 1.0."
         | true, r -> r
 
-    let private tryParseBoolText (value: string) =
-        match value.Trim().ToLowerInvariant() with
-        | "1" | "true" | "yes" | "on" -> Some true
-        | "0" | "false" | "no" | "off" -> Some false
-        | _ -> None
-
-    let private tryParseBoolElement (element: JsonElement) =
-        match element.ValueKind with
-        | JsonValueKind.True -> Some true
-        | JsonValueKind.False -> Some false
-        | JsonValueKind.String -> element.GetString() |> Option.ofObj |> Option.bind tryParseBoolText
-        | _ -> None
-
-    let parseBoolNode (node: JsonNode option) (label: string) =
-        let parsed =
-            node
-            |> Option.bind (fun value ->
-                try Some(value.GetValue<JsonElement>())
-                with :? InvalidOperationException -> None)
-            |> Option.bind tryParseBoolElement
-
-        match parsed with
-        | Some value -> value
-        | None -> invalidValue $"{label} harus berupa boolean."
-
     let parseBoolString (value: string) (label: string) =
-        match tryParseBoolText value with
-        | Some parsed -> parsed
-        | None -> invalidValue $"{label} harus berupa boolean."
+        match Boolean.TryParse(value) with
+        | true, parsed -> parsed
+        | false, _ -> invalidValue $"{label} harus berupa true atau false."
 
     let parsePrecedence (value: string) : int option =
         match value.Trim(), Int32.TryParse(value.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture) with
@@ -180,50 +139,32 @@ module Config =
             invalidValue "Precedence tidak boleh negatif."
         | _, (true, precedence) -> Some precedence
 
-    let private pythonStringLiteral (value: string) =
-        let quote = if value.Contains('\'') && not (value.Contains('"')) then '"' else '\''
-        let escaped =
-            value
-                .Replace("\\", "\\\\")
-                .Replace(string quote, "\\" + string quote)
-                .Replace("\n", "\\n")
-                .Replace("\r", "\\r")
-                .Replace("\t", "\\t")
-        string quote + escaped + string quote
+    let private readValue (raw: JsonObject) (name: string) (fallback: 'T) (convert: JsonNode -> 'T option) : 'T =
+        if not (raw.ContainsKey(name)) then
+            fallback
+        else
+            match JsonNodeHelpers.tryGetProp raw name |> Option.bind convert with
+            | Some value -> value
+            | None -> invalidValue $"Tipe nilai {name} tidak valid."
 
-    let rec private jsonElementToPythonRepr (element: JsonElement) =
-        match element.ValueKind with
-        | JsonValueKind.Null | JsonValueKind.Undefined -> "None"
-        | JsonValueKind.String -> element.GetString() |> Option.ofObj |> Option.defaultValue "" |> pythonStringLiteral
-        | JsonValueKind.True -> "True"
-        | JsonValueKind.False -> "False"
-        | JsonValueKind.Number -> element.GetRawText()
-        | JsonValueKind.Array ->
-            element.EnumerateArray()
-            |> Seq.map jsonElementToPythonRepr
-            |> String.concat ", "
-            |> fun values -> "[" + values + "]"
-        | JsonValueKind.Object ->
-            element.EnumerateObject()
-            |> Seq.map (fun property -> pythonStringLiteral property.Name + ": " + jsonElementToPythonRepr property.Value)
-            |> String.concat ", "
-            |> fun values -> "{" + values + "}"
-        | _ -> element.GetRawText()
+    let private asString (node: JsonNode) =
+        if node.GetValueKind() = JsonValueKind.String then Some(node.GetValue<string>()) else None
 
-    let private jsonElementToString (element: JsonElement) (fallback: string) =
-        match element.ValueKind with
-        | JsonValueKind.Null | JsonValueKind.Undefined -> fallback
-        | JsonValueKind.String -> element.GetString() |> Option.ofObj |> Option.defaultValue fallback
-        | JsonValueKind.True -> "True"
-        | JsonValueKind.False -> "False"
-        | _ -> element.GetRawText()
+    let private asBool (node: JsonNode) =
+        match node.GetValueKind() with
+        | JsonValueKind.True -> Some true
+        | JsonValueKind.False -> Some false
+        | _ -> None
 
-    let private jsonNodeToString (node: JsonNode) (fallback: string) =
-        match node with
-        | :? JsonObject | :? JsonArray ->
-            use document = JsonDocument.Parse(node.ToJsonString())
-            jsonElementToPythonRepr document.RootElement
-        | _ -> jsonElementToString (node.GetValue<JsonElement>()) fallback
+    let private asInt (node: JsonNode) =
+        match Int32.TryParse(node.ToString(), NumberStyles.Integer, CultureInfo.InvariantCulture) with
+        | true, value -> Some value
+        | false, _ -> None
+
+    let private asFloat (node: JsonNode) =
+        match Double.TryParse(node.ToString(), NumberStyles.Float, CultureInfo.InvariantCulture) with
+        | true, value -> Some value
+        | false, _ -> None
 
     let private loadSettingsFile (path: string) : Settings =
         let rawNode =
@@ -242,43 +183,39 @@ module Config =
 
         try
             let defaults = Settings.Default
-            let getProp name = readField raw name
-            let getString name fallback =
-                match getProp name with
-                | Missing -> fallback
-                | ExplicitNull -> "None"
-                | Present node -> jsonNodeToString node fallback
-            let getBool name fallback =
-                match getProp name with
-                | Missing -> fallback
-                | ExplicitNull -> parseBoolString "None" name
-                | Present node -> parseBoolNode (Some node) name
+            let getString name fallback = readValue raw name fallback asString
+            let getBool name fallback = readValue raw name fallback asBool
+            let getInt name fallback = readValue raw name fallback asInt
 
             let prefix = validatePrefix (getString "list_prefix" defaults.ListPrefix)
             let auto = getBool "rule_name_auto" true
             let storedRule = (getString "rule_name" (Helpers.autoRuleName prefix)).Trim()
             let ruleName =
-                match auto, storedRule with
-                | true, _ -> Helpers.autoRuleName prefix
-                | false, value when String.IsNullOrWhiteSpace(value) ->
+                if auto then Helpers.autoRuleName prefix
+                elif String.IsNullOrWhiteSpace(storedRule) then
                     invalidValue "Nama firewall policy tidak boleh kosong saat rule_name_auto=false."
-                | false, value -> value
+                else storedRule
 
-            let precRaw =
-                match getProp "rule_precedence" with
-                | Missing | ExplicitNull -> ""
-                | Present node -> jsonNodeToString node ""
-            let strict = getBool "strict_verify" false
+            // null atau tidak ada berarti precedence otomatis.
+            let precedence =
+                JsonNodeHelpers.tryGetProp raw "rule_precedence"
+                |> Option.map (fun node -> parsePrecedence (node.ToString()))
+                |> Option.flatten
+
+            let shardCount = getInt "shard_count" defaults.ShardCount
+            let maxWorkers = getInt "max_workers" defaults.MaxWorkers
+            let minimumDomains = getInt "minimum_domains" defaults.MinimumDomains
+            let ratio = readValue raw "min_retention_ratio" defaults.MinRetentionRatio asFloat
 
             { ListPrefix = prefix
               RuleName = ruleName
               UpstreamUrl = validateUrl (getString "upstream_url" defaults.UpstreamUrl)
-              ShardCount = parseShardCount (getString "shard_count" (string defaults.ShardCount))
-              MaxWorkers = parsePositiveInt (getString "max_workers" (string defaults.MaxWorkers)) "Workers" (Some 32)
-              RulePrecedence = parsePrecedence precRaw
-              MinimumDomains = parsePositiveInt (getString "minimum_domains" (string defaults.MinimumDomains)) "Minimum domain" None
-              MinRetentionRatio = parseRatio (getString "min_retention_ratio" (defaults.MinRetentionRatio.ToString(CultureInfo.InvariantCulture)))
-              StrictVerify = strict
+              ShardCount = parseShardCount (string shardCount)
+              MaxWorkers = parsePositiveInt (string maxWorkers) "Workers" (Some 32)
+              RulePrecedence = precedence
+              MinimumDomains = parsePositiveInt (string minimumDomains) "Minimum domain" None
+              MinRetentionRatio = parseRatio (ratio.ToString(CultureInfo.InvariantCulture))
+              StrictVerify = getBool "strict_verify" false
               RuleNameAuto = auto }
         with
         | (:? ArgumentException | :? InvalidOperationException | :? FormatException) as ex ->
@@ -398,33 +335,31 @@ module Config =
         Console.WriteLine($"Configuration saved to {configPath ()}")
 
     let private readMaskedLine () =
-        let sb = StringBuilder()
-        let mutable reading = true
-        while reading do
+        let rec loop (chars: char list) =
             let key = Console.ReadKey(intercept = true)
             match key.Key with
             | ConsoleKey.Enter ->
                 Console.WriteLine()
-                reading <- false
-            | ConsoleKey.Backspace when sb.Length > 0 -> sb.Remove(sb.Length - 1, 1) |> ignore
-            | ConsoleKey.Backspace -> ()
-            | _ when not (Char.IsControl(key.KeyChar)) -> sb.Append(key.KeyChar) |> ignore
-            | _ -> ()
-        sb.ToString().Trim()
+                chars |> List.rev |> Array.ofList |> String |> _.Trim()
+            | ConsoleKey.Backspace ->
+                match chars with
+                | _ :: tail -> loop tail
+                | [] -> loop []
+            | _ when not (Char.IsControl(key.KeyChar)) -> loop (key.KeyChar :: chars)
+            | _ -> loop chars
+        loop []
 
     let private missingCredentialNames (accountId: string) (apiToken: string) =
         [ if String.IsNullOrEmpty(accountId) then "CF_ACCOUNT_ID"
           if String.IsNullOrEmpty(apiToken) then "CF_API_TOKEN" ]
 
-    let private readCredential (label: string) (readValue: unit -> string) =
-        let mutable value = ""
-        while String.IsNullOrEmpty(value) do
-            Console.Write($"Cloudflare {label}: ")
-            value <- readValue () |> fun input -> input.Trim()
-            match value with
-            | "" -> Console.Error.WriteLine($"{label} tidak boleh kosong.")
-            | _ -> ()
-        value
+    let rec private readCredential (label: string) (readValue: unit -> string) =
+        Console.Write($"Cloudflare {label}: ")
+        match (readValue ()).Trim() with
+        | "" ->
+            Console.Error.WriteLine($"{label} tidak boleh kosong.")
+            readCredential label readValue
+        | value -> value
 
     let loadRuntimeConfig () : RuntimeConfig =
         let settings = loadSavedSettings ()

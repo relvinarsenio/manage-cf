@@ -4,7 +4,6 @@ open System
 open System.Collections.Concurrent
 open System.Globalization
 open System.Text.RegularExpressions
-open System.Threading
 open System.Threading.Tasks
 
 module private Concurrency =

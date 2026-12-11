@@ -1,9 +1,8 @@
 namespace ManageCf
 
 open System
-open System.Collections.Generic
+open System.IO
 open System.Net.Http
-open System.Threading.Tasks
 
 type UpstreamProvider(config: RuntimeConfig, reporter: IReporter, ?httpClient: HttpClient) =
     let ownsClient = httpClient.IsNone
@@ -20,6 +19,40 @@ type UpstreamProvider(config: RuntimeConfig, reporter: IReporter, ?httpClient: H
             c.Timeout <- TimeSpan.FromSeconds(float Constants.RequestTimeout)
             c
 
+    let ensureValidResponse (resp: HttpResponseMessage) =
+        if not resp.IsSuccessStatusCode then
+            raise (UpstreamException($"Gagal mengunduh upstream: HTTP {int resp.StatusCode} ({resp.ReasonPhrase})"))
+
+        let contentType =
+            match resp.Content.Headers.ContentType with
+            | null -> ""
+            | ct -> (ct.MediaType |> Option.ofObj |> Option.defaultValue "").ToLowerInvariant()
+
+        if contentType.Contains("text/html") then
+            raise (UpstreamException("Upstream mengembalikan HTML, bukan blocklist."))
+
+    let readLines (reader: StreamReader) = seq { while not reader.EndOfStream do nonNull (reader.ReadLine()) }
+
+    let downloadUniqueDomainsAsync (url: string) =
+        task {
+            try
+                use req = new HttpRequestMessage(HttpMethod.Get, url)
+                req.Headers.TryAddWithoutValidation("Accept", "text/plain,*/*") |> ignore
+                use! resp = client.SendAsync(req)
+                ensureValidResponse resp
+
+                use! stream = resp.Content.ReadAsStreamAsync()
+                use reader = new StreamReader(stream)
+                return
+                    readLines reader
+                    |> Seq.choose Helpers.normalizeDomain
+                    |> Set.ofSeq
+                    |> Set.toList
+            with
+            | (:? HttpRequestException | :? OperationCanceledException | :? UriFormatException | :? ArgumentException | :? IOException) as ex ->
+                    return raise (UpstreamException($"Gagal mengunduh upstream: {ex.Message}"))
+        }
+
     member _.ValidateDomainCount(domains: string list, previousTotal: int) =
         let settings = config.Settings
         let currentTotal = LanguagePrimitives.Int32WithMeasure<domains>(domains.Length)
@@ -32,58 +65,17 @@ type UpstreamProvider(config: RuntimeConfig, reporter: IReporter, ?httpClient: H
 
         let minimumRetained: float<domains> = float previousDomainCount * 1.0<domains> * settings.MinRetentionRatio
         let currentTotalAsFloat: float<domains> = float currentTotal * 1.0<domains>
-        match previousDomainCount > 0<domains> && currentTotalAsFloat < minimumRetained with
-        | true ->
+        if previousDomainCount > 0<domains> && currentTotalAsFloat < minimumRetained then
             raise (UpstreamException(
                 $"Upstream turun drastis: {Formatting.number (int currentTotal)} vs {Formatting.number previousTotal} sebelumnya (< {Formatting.percent settings.MinRetentionRatio}). " +
                 "Sinkronisasi dibatalkan untuk mencegah penghapusan massal."))
-        | false -> ()
 
     interface IDomainSource with
         member this.DownloadDomainsAsync(previousTotal) =
             task {
                 let settings = config.Settings
                 reporter.Log($"Mengunduh upstream: {settings.UpstreamUrl}")
-
-                use req = new HttpRequestMessage(HttpMethod.Get, settings.UpstreamUrl)
-                req.Headers.TryAddWithoutValidation("Accept", "text/plain,*/*") |> ignore
-
-                let! resp =
-                    try
-                        client.SendAsync(req)
-                    with ex ->
-                        match ex with
-                        | :? HttpRequestException
-                        | :? OperationCanceledException
-                        | :? UriFormatException
-                        | :? ArgumentException ->
-                            raise (UpstreamException($"Gagal mengunduh upstream: {ex.Message}"))
-                        | _ -> reraise()
-
-                use resp = resp
-                if not resp.IsSuccessStatusCode then
-                    raise (UpstreamException($"Gagal mengunduh upstream: HTTP {int resp.StatusCode} ({resp.ReasonPhrase})"))
-
-                let contentType =
-                    match resp.Content.Headers.ContentType with
-                    | null -> ""
-                    | ct -> (ct.MediaType |> Option.ofObj |> Option.defaultValue "").ToLowerInvariant()
-
-                if contentType.Contains("text/html") then
-                    raise (UpstreamException("Upstream mengembalikan HTML, bukan blocklist."))
-
-                let! text = resp.Content.ReadAsStringAsync()
-                let unique = HashSet<string>(StringComparer.Ordinal)
-                for line in Helpers.splitPythonLines text do
-                    match Helpers.normalizeDomain line with
-                    | Some domain -> unique.Add(domain) |> ignore
-                    | None -> ()
-
-                let domains =
-                    unique
-                    |> Seq.sortWith (fun a b -> StringComparer.Ordinal.Compare(a, b))
-                    |> List.ofSeq
-
+                let! domains = downloadUniqueDomainsAsync settings.UpstreamUrl
                 this.ValidateDomainCount(domains, previousTotal)
 
                 reporter.Log($"Upstream valid: {Formatting.number domains.Length} domain", LogLevel.Success)

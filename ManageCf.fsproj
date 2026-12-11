@@ -13,9 +13,14 @@
 		<PublishAot>true</PublishAot>
 		<OptimizationPreference>Size</OptimizationPreference>
 		<TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+		<TrimmerSingleWarn>false</TrimmerSingleWarn>
+		<EnforceCodeStyleInBuild>True</EnforceCodeStyleInBuild>
+		<AnalysisLevel>latest-recommended</AnalysisLevel>
+		<EnableNETAnalyzers>True</EnableNETAnalyzers>
+		<RunAnalyzersDuringBuild>True</RunAnalyzersDuringBuild>
 	</PropertyGroup>
 
-	<ItemGroup>
+	<ItemGroup Label="Source">
 		<Compile Include="Domain.fs" />
 		<Compile Include="Config.fs" />
 		<Compile Include="Reporter.fs" />

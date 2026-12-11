@@ -1,7 +1,6 @@
 namespace ManageCf
 
 open System
-open System.Collections.Generic
 open System.Globalization
 open System.Net
 open System.Net.Http
@@ -14,30 +13,32 @@ open System.Threading.Tasks
 module private JsonHelpers =
     let tryGetProp = JsonNodeHelpers.tryGetProp
 
+    let private (|JsonStr|JsonNum|JsonBool|JsonNull|JsonOther|) (el: JsonElement) =
+        match el.ValueKind with
+        | JsonValueKind.String -> JsonStr(el.GetString() |> Option.ofObj)
+        | JsonValueKind.Number -> JsonNum el
+        | JsonValueKind.True -> JsonBool true
+        | JsonValueKind.False -> JsonBool false
+        | JsonValueKind.Null | JsonValueKind.Undefined -> JsonNull
+        | _ -> JsonOther(el.GetRawText())
+
     let private elementString (element: JsonElement) =
-        match element.ValueKind with
-        | JsonValueKind.String -> element.GetString() |> Option.ofObj |> Option.defaultValue ""
-        | JsonValueKind.Null | JsonValueKind.Undefined -> ""
+        match element with
+        | JsonStr value -> value |> Option.defaultValue ""
+        | JsonNull -> ""
         | _ -> element.GetRawText()
 
     let getString (obj: JsonObject) (prop: string) =
-        tryGetProp obj prop
-        |> Option.map (fun node -> node.GetValue<JsonElement>() |> elementString)
-        |> Option.defaultValue ""
+        tryGetProp obj prop |> Option.map (_.GetValue<JsonElement>() >> elementString) |> Option.defaultValue ""
 
     let private elementStringOption (element: JsonElement) =
-        match element.ValueKind with
-        | JsonValueKind.Null | JsonValueKind.Undefined -> None
-        | JsonValueKind.String ->
-            element.GetString()
-            |> Option.ofObj
-            |> Option.filter (String.IsNullOrEmpty >> not)
+        match element with
+        | JsonNull -> None
+        | JsonStr value -> value |> Option.filter (String.IsNullOrEmpty >> not)
         | _ -> Some(element.GetRawText())
 
     let getStringOption (obj: JsonObject) (prop: string) =
-        tryGetProp obj prop
-        |> Option.map (fun node -> node.GetValue<JsonElement>() |> elementStringOption)
-        |> Option.flatten
+        tryGetProp obj prop |> Option.bind (_.GetValue<JsonElement>() >> elementStringOption)
 
     let private parseInt32 (value: string) =
         match Int32.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture) with
@@ -45,48 +46,36 @@ module private JsonHelpers =
         | false, _ -> None
 
     let private elementIntOption (element: JsonElement) =
-        let parsedNumber =
-            match element.ValueKind with
-            | JsonValueKind.Number -> element.TryGetInt32()
-            | _ -> false, 0
-
-        match element.ValueKind, parsedNumber with
-        | JsonValueKind.Number, (true, parsed) -> Some parsed
-        | JsonValueKind.String, _ ->
-            element.GetString()
-            |> Option.ofObj
-            |> Option.bind parseInt32
+        match element with
+        | JsonNum el ->
+            match el.TryGetInt32() with
+            | true, parsed -> Some parsed
+            | false, _ -> None
+        | JsonStr value -> value |> Option.bind parseInt32
         | _ -> None
 
     let getInt (obj: JsonObject) (prop: string) =
-        tryGetProp obj prop
-        |> Option.map (fun node -> node.GetValue<JsonElement>() |> elementIntOption)
-        |> Option.flatten
-        |> Option.defaultValue 0
+        tryGetProp obj prop |> Option.bind (_.GetValue<JsonElement>() >> elementIntOption) |> Option.defaultValue 0
 
     let getIntOption (obj: JsonObject) (prop: string) =
-        tryGetProp obj prop
-        |> Option.map (fun node -> node.GetValue<JsonElement>() |> elementIntOption)
-        |> Option.flatten
+        tryGetProp obj prop |> Option.bind (_.GetValue<JsonElement>() >> elementIntOption)
 
     let getBool (obj: JsonObject) (prop: string) =
-        tryGetProp obj prop
-        |> Option.exists (fun node -> node.GetValue<JsonElement>().ValueKind = JsonValueKind.True)
+        tryGetProp obj prop |> Option.exists (fun node -> node.GetValue<JsonElement>().ValueKind = JsonValueKind.True)
 
     let private tryGetStringNode (node: JsonNode | null) =
         match node with
         | null -> None
-        | value when value.GetValue<JsonElement>().ValueKind = JsonValueKind.String ->
-            value.GetValue<JsonElement>().GetString() |> Option.ofObj
-        | _ -> None
+        | value ->
+            match value.GetValue<JsonElement>() with
+            | JsonStr str -> str
+            | _ -> None
 
     let getStringList (obj: JsonObject) (prop: string) =
         match tryGetProp obj prop with
         | Some (:? JsonArray as arr) ->
-            let values = arr |> Seq.map tryGetStringNode |> List.ofSeq
-            match values |> List.forall Option.isSome with
-            | true -> values |> List.choose id
-            | false -> []
+            let values = arr |> Seq.map tryGetStringNode |> Seq.toList
+            if values |> List.forall Option.isSome then values |> List.choose id else []
         | _ -> []
 
     let parseGatewayList (obj: JsonObject) : GatewayList =
@@ -98,12 +87,11 @@ module private JsonHelpers =
 
     let parseGatewayRule (obj: JsonObject) : GatewayRule =
         let ruleSettings =
-            match tryGetProp obj "rule_settings" with
-            | Some (:? JsonObject as rs) ->
-                Some
-                    { BlockPageEnabled = getBool rs "block_page_enabled"
-                      BlockReason = getString rs "block_reason" }
-            | _ -> None
+            tryGetProp obj "rule_settings"
+            |> Option.bind (function
+                | :? JsonObject as rs ->
+                    Some { BlockPageEnabled = getBool rs "block_page_enabled"; BlockReason = getString rs "block_reason" }
+                | _ -> None)
 
         { Id = getString obj "id"
           Name = getString obj "name"
@@ -122,46 +110,56 @@ module private JsonHelpers =
         | _ -> raise (CloudflareApiException(errorMessage))
 
     let mapResultAsync (parser: JsonObject -> 'T) (errorMessage: string) (response: Task<JsonObject>) : Task<'T> =
-        response
-        |> Task.map (fun body -> parseResultObject body errorMessage |> parser)
+        response |> Task.map (fun body -> parseResultObject body errorMessage |> parser)
+
+    let private toNode (value: JsonNode | null) : JsonNode =
+        match value with
+        | null -> JsonValue.Create("") :> JsonNode
+        | node -> node
+
+    let private jsonObject (fields: (string * JsonNode) list) =
+        let obj = JsonObject()
+        fields |> List.iter (fun (key, value) -> obj[key] <- value)
+        obj
 
     let serializeDomainListPayload (name: string) (domains: string list) (description: string) (listType: string option) =
-        let payload = JsonObject()
-        payload["name"] <- JsonValue.Create(name)
-        listType |> Option.iter (fun value -> payload["type"] <- JsonValue.Create(value))
-        payload["description"] <- JsonValue.Create(description)
-        let items = JsonArray()
-        for domain in domains do
-            let item = JsonObject()
-            item["value"] <- JsonValue.Create(domain)
-            items.Add(item)
-        payload["items"] <- items
-        payload.ToJsonString()
+        let items =
+            domains
+            |> Seq.map (fun domain -> jsonObject [ ("value", JsonValue.Create(domain) |> toNode) ] :> JsonNode)
+            |> Seq.toArray
+            |> fun nodes -> JsonArray(nodes) :> JsonNode
+
+        [ Some("name", JsonValue.Create(name) |> toNode)
+          listType |> Option.map (fun value -> "type", JsonValue.Create(value) |> toNode)
+          Some("description", JsonValue.Create(description) |> toNode)
+          Some("items", items) ]
+        |> List.choose id
+        |> jsonObject
+        |> _.ToJsonString()
 
     let serializeRulePayload (payload: GatewayRulePayload) =
-        let obj = JsonObject()
-        obj["name"] <- JsonValue.Create(payload.Name)
-        obj["description"] <- JsonValue.Create(payload.Description)
-        obj["action"] <- JsonValue.Create(payload.Action)
-        obj["enabled"] <- JsonValue.Create(payload.Enabled)
+        let ruleSettings =
+            jsonObject
+                [ ("block_page_enabled", JsonValue.Create(payload.RuleSettings.BlockPageEnabled) |> toNode)
+                  ("block_reason", JsonValue.Create(payload.RuleSettings.BlockReason) |> toNode) ]
 
-        let filters = JsonArray()
-        for f in payload.Filters do
-            filters.Add(JsonValue.Create(f))
-        obj["filters"] <- filters
+        let filters =
+            payload.Filters
+            |> Seq.map (fun f -> JsonValue.Create(f) |> toNode)
+            |> Seq.toArray
+            |> fun nodes -> JsonArray(nodes) :> JsonNode
 
-        obj["traffic"] <- JsonValue.Create(payload.Traffic)
-
-        let rs = JsonObject()
-        rs["block_page_enabled"] <- JsonValue.Create(payload.RuleSettings.BlockPageEnabled)
-        rs["block_reason"] <- JsonValue.Create(payload.RuleSettings.BlockReason)
-        obj["rule_settings"] <- rs
-
-        match payload.Precedence with
-        | Some p -> obj["precedence"] <- JsonValue.Create(p)
-        | None -> ()
-
-        obj.ToJsonString()
+        [ Some("name", JsonValue.Create(payload.Name) |> toNode)
+          Some("description", JsonValue.Create(payload.Description) |> toNode)
+          Some("action", JsonValue.Create(payload.Action) |> toNode)
+          Some("enabled", JsonValue.Create(payload.Enabled) |> toNode)
+          Some("filters", filters)
+          Some("traffic", JsonValue.Create(payload.Traffic) |> toNode)
+          Some("rule_settings", ruleSettings :> JsonNode)
+          payload.Precedence |> Option.map (fun p -> "precedence", JsonValue.Create(p) |> toNode) ]
+        |> List.choose id
+        |> jsonObject
+        |> _.ToJsonString()
 
 type private GatewayHttpMethod =
     | Get
@@ -189,6 +187,20 @@ module private GatewayHttpMethod =
         | Get | Put | Patch | Delete -> true
         | Post -> false
 
+type private ResponseOutcome<'T> =
+    | Completed of 'T
+    | RetryAfterDelay of nextAttempt: int
+    | ExhaustedRetries
+
+module private HttpStatusPatterns =
+    let (|RateLimited|ServerError|OtherStatus|) (status: HttpStatusCode) =
+        match int status with
+        | 429 -> RateLimited
+        | code when code >= 500 -> ServerError
+        | _ -> OtherStatus
+
+open HttpStatusPatterns
+
 type CloudflareGatewayClient(config: RuntimeConfig) =
     let handler =
         new SocketsHttpHandler(
@@ -208,19 +220,22 @@ type CloudflareGatewayClient(config: RuntimeConfig) =
     static member private ExponentialBackoff(attempt: int) : float<seconds> =
         Math.Pow(2.0, float (attempt - 1)) * 1.0<seconds>
 
-    static member RetryDelay(response: HttpResponseMessage, attempt: int) : float<seconds> option =
-        let code = int response.StatusCode
-        let retryable = code = 429 || code >= 500
-        let mutable vals: IEnumerable<string> = Seq.empty
-        let hasRetryAfter = response.Headers.TryGetValues("Retry-After", &vals)
-        let retryAfterStr =
-            match hasRetryAfter with
-            | true -> vals |> Seq.tryHead |> Option.defaultValue ""
-            | false -> ""
+    static member private ParseRetryAfter(response: HttpResponseMessage) : float<seconds> option =
+        match response.Headers.TryGetValues("Retry-After") with
+        | true, NonNull values ->
+            values
+            |> Seq.tryHead
+            |> Option.bind (fun s ->
+                match Double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture) with
+                | true, sec -> Some(max (LanguagePrimitives.FloatWithMeasure<seconds>(sec)) 1.0<seconds>)
+                | false, _ -> None)
+        | _ -> None
 
-        match retryable, attempt < Constants.MaxRetries, Double.TryParse(retryAfterStr, NumberStyles.Float, CultureInfo.InvariantCulture) with
-        | true, true, (true, seconds) -> Some(max (LanguagePrimitives.FloatWithMeasure<seconds>(seconds)) 1.0<seconds>)
-        | true, true, (false, _) -> Some(CloudflareGatewayClient.ExponentialBackoff(attempt))
+    static member RetryDelay(response: HttpResponseMessage, attempt: int) : float<seconds> option =
+        match response.StatusCode, attempt < Constants.MaxRetries with
+        | (RateLimited | ServerError), true ->
+            CloudflareGatewayClient.ParseRetryAfter(response)
+            |> Option.orElseWith (fun () -> Some(CloudflareGatewayClient.ExponentialBackoff(attempt)))
         | _ -> None
 
     static member ParseResponse(statusCode: HttpStatusCode, isSuccess: bool, rawText: string, method: string, url: string) : JsonObject =
@@ -229,58 +244,53 @@ type CloudflareGatewayClient(config: RuntimeConfig) =
             try JsonNode.Parse(rawText) |> Option.ofObj
             with :? JsonException -> None
 
-        let body =
+        let bodyResult =
             match parsed with
-            | None ->
-                raise (CloudflareApiException($"{method} {url} mengembalikan non-JSON (HTTP {int statusCode}): {preview}"))
-            | Some (:? JsonObject as obj) -> obj
-            | Some _ ->
-                raise (CloudflareApiException($"{method} {url} mengembalikan non-JSON object (HTTP {int statusCode}): {preview}"))
+            | None -> Result.Error $"{method} {url} mengembalikan non-JSON (HTTP {int statusCode}): {preview}"
+            | Some (:? JsonObject as obj) -> Result.Ok obj
+            | Some _ -> Result.Error $"{method} {url} mengembalikan non-JSON object (HTTP {int statusCode}): {preview}"
 
-        let apiSuccess =
-            match JsonHelpers.tryGetProp body "success" with
-            | Some node -> node.GetValue<JsonElement>().ValueKind = JsonValueKind.True
-            | None -> false
+        bodyResult
+        |> Result.bind (fun body ->
+            let apiSuccess =
+                JsonHelpers.tryGetProp body "success"
+                |> Option.exists (fun node -> node.GetValue<JsonElement>().ValueKind = JsonValueKind.True)
 
-        if isSuccess && apiSuccess then
-            body
-        else
-            let errorsText =
-                match JsonHelpers.tryGetProp body "errors" with
-                | Some n -> n.ToJsonString()
-                | None -> "[]"
-            let messagesText =
-                match JsonHelpers.tryGetProp body "messages" with
-                | Some n -> n.ToJsonString()
-                | None -> "[]"
-            raise (CloudflareApiException($"{method} {url} gagal (HTTP {int statusCode}). errors={errorsText}, messages={messagesText}"))
+            if isSuccess && apiSuccess then
+                Result.Ok body
+            else
+                let readArrayProp prop =
+                    JsonHelpers.tryGetProp body prop |> Option.map _.ToJsonString() |> Option.defaultValue "[]"
+                let errors = readArrayProp "errors"
+                let messages = readArrayProp "messages"
+                Result.Error $"{method} {url} gagal (HTTP {int statusCode}). errors={errors}, messages={messages}")
+        |> function
+            | Result.Ok body -> body
+            | Result.Error msg -> raise (CloudflareApiException(msg))
 
     member private _.BuildUrl(path: string, queryParams: (string * string) list option) =
         let baseUrl = $"{config.GatewayBaseUrl}{path}"
-        match queryParams with
-        | None | Some [] -> baseUrl
-        | Some qp ->
-            let query =
-                qp
-                |> List.map (fun (k, v) -> $"{Uri.EscapeDataString(k)}={Uri.EscapeDataString(v)}")
-                |> String.concat "&"
-            $"{baseUrl}?{query}"
+        queryParams
+        |> Option.filter (List.isEmpty >> not)
+        |> Option.map (fun qp ->
+            qp
+            |> Seq.map (fun (k, v) -> $"{Uri.EscapeDataString(k)}={Uri.EscapeDataString(v)}")
+            |> String.concat "&"
+            |> fun query -> $"{baseUrl}?{query}")
+        |> Option.defaultValue baseUrl
 
     member private _.SendRequestAsync(method: GatewayHttpMethod, url: string, jsonPayload: string option) : Task<Result<HttpResponseMessage, exn>> =
         task {
             try
                 use req = new HttpRequestMessage(GatewayHttpMethod.toHttpMethod method, url)
-                match jsonPayload with
-                | Some body -> req.Content <- new StringContent(body, Encoding.UTF8, "application/json")
-                | None -> ()
+                jsonPayload |> Option.iter (fun body -> req.Content <- new StringContent(body, Encoding.UTF8, "application/json"))
                 let! response = httpClient.SendAsync(req)
                 return Result.Ok response
             with
-            | :? HttpRequestException as ex -> return Result.Error ex
-            | :? OperationCanceledException as ex -> return Result.Error ex
-            | :? UriFormatException as ex -> return Result.Error ex
+            | :? HttpRequestException
+            | :? OperationCanceledException
+            | :? UriFormatException
             | :? ArgumentException as ex -> return Result.Error ex
-            | _ -> return reraise()
         }
 
     member private _.NextAttemptAfterNetworkErrorAsync(method: GatewayHttpMethod, url: string, attempt: int, error: exn) : Task<int> =
@@ -309,24 +319,26 @@ type CloudflareGatewayClient(config: RuntimeConfig) =
                 $"{ex.Message} Hasil operasi POST mungkin tidak diketahui; " +
                 "request tidak diulang otomatis. Periksa resource di " +
                 "Cloudflare sebelum mencoba lagi."))
-        | :? CloudflareApiException -> reraise()
 
-    member private this.ProcessResponseAsync(response: HttpResponseMessage, method: GatewayHttpMethod, url: string, attempt: int) =
+    member private this.ProcessResponseAsync(response: HttpResponseMessage, method: GatewayHttpMethod, url: string, attempt: int) : Task<ResponseOutcome<JsonObject>> =
         task {
             use response = response
             let statusCode = response.StatusCode
-            let delay =
-                match method, int statusCode >= 500 with
-                | Post, true -> None
-                | _ -> CloudflareGatewayClient.RetryDelay(response, attempt)
 
-            match delay with
+            let retryDelay =
+                match method, statusCode with
+                | Post, ServerError -> None
+                | _, (RateLimited | ServerError) -> CloudflareGatewayClient.RetryDelay(response, attempt)
+                | _, OtherStatus -> None
+
+            match retryDelay with
             | Some seconds ->
                 do! Task.Delay(TimeSpan.FromSeconds(float seconds))
-                return None, attempt + 1
+                let nextAttempt = attempt + 1
+                return if nextAttempt <= Constants.MaxRetries then RetryAfterDelay nextAttempt else ExhaustedRetries
             | None ->
                 let! rawText = response.Content.ReadAsStringAsync()
-                return Some(this.ParseAttemptResponse(statusCode, response.IsSuccessStatusCode, rawText, method, url)), attempt
+                return Completed(this.ParseAttemptResponse(statusCode, response.IsSuccessStatusCode, rawText, method, url))
         }
 
     member private _.ParseResultArray(path: string, body: JsonObject) =
@@ -334,35 +346,33 @@ type CloudflareGatewayClient(config: RuntimeConfig) =
         | None -> raise (CloudflareApiException($"Response {path} tidak menyertakan properti result."))
         | Some (:? JsonArray as arr) ->
             arr
-            |> Seq.mapi (fun index item -> index, item)
-            |> Seq.map (function
-                | _, (:? JsonObject as item) -> item
-                | index, _ ->
-                    raise (CloudflareApiException(
-                        $"Elemen result ke-{index} pada response {path} bukan object.")))
-            |> List.ofSeq
+            |> Seq.mapi (fun index -> function
+                | :? JsonObject as item -> item
+                | _ -> raise (CloudflareApiException($"Elemen result ke-{index} pada response {path} bukan object.")))
+            |> Seq.toList
         | _ -> raise (CloudflareApiException($"Result {path} bukan array."))
 
     member private _.ParsePaginationComplete(path: string, page: int, perPage: int, body: JsonObject) =
-        let metadata =
-            match JsonHelpers.tryGetProp body "result_info" with
-            | Some (:? JsonObject as obj) when obj.Count > 0 -> obj
-            | _ ->
-                raise (CloudflareApiException(
-                    $"Response {path} tidak menyertakan result_info; " +
-                    "pagination dihentikan untuk menghindari hasil parsial."))
+        let missingInfoMsg =
+            $"Response {path} tidak menyertakan result_info; pagination dihentikan untuk menghindari hasil parsial."
+        let missingCountMsg =
+            $"Response {path} tidak menyertakan total_count; pagination dihentikan untuk menghindari hasil parsial."
 
-        let totalCount =
+        JsonHelpers.tryGetProp body "result_info"
+        |> function
+            | Some (:? JsonObject as obj) when obj.Count > 0 -> Result.Ok obj
+            | _ -> Result.Error missingInfoMsg
+        |> Result.bind (fun metadata ->
             match JsonHelpers.getIntOption metadata "total_count" with
-            | Some total -> total
-            | None ->
-                raise (CloudflareApiException(
-                    $"Response {path} tidak menyertakan total_count; " +
-                    "pagination dihentikan untuk menghindari hasil parsial."))
-
-        let currentPage = JsonHelpers.getIntOption metadata "page" |> Option.defaultValue page
-        let responsePageSize = JsonHelpers.getIntOption metadata "per_page" |> Option.defaultValue perPage
-        currentPage * responsePageSize >= totalCount
+            | Some total -> Result.Ok(metadata, total)
+            | None -> Result.Error missingCountMsg)
+        |> Result.map (fun (metadata, totalCount) ->
+            let currentPage = JsonHelpers.getIntOption metadata "page" |> Option.defaultValue page
+            let responsePageSize = JsonHelpers.getIntOption metadata "per_page" |> Option.defaultValue perPage
+            currentPage * responsePageSize >= totalCount)
+        |> function
+            | Result.Ok isComplete -> isComplete
+            | Result.Error msg -> raise (CloudflareApiException(msg))
 
     member private this.RetryNetworkFailureAsync(method: GatewayHttpMethod, url: string, jsonPayload: string option, attempt: int, error: exn) =
         task {
@@ -372,65 +382,60 @@ type CloudflareGatewayClient(config: RuntimeConfig) =
 
     member private this.RetryResponseAsync(method: GatewayHttpMethod, url: string, jsonPayload: string option, response: HttpResponseMessage, attempt: int) =
         task {
-            let! parsedResponse, nextAttempt = this.ProcessResponseAsync(response, method, url, attempt)
-            match parsedResponse with
-            | Some body -> return body
-            | None when nextAttempt <= Constants.MaxRetries ->
-                return! this.RequestWithRetryAsync(method, url, jsonPayload, nextAttempt)
-            | None ->
-                return raise (CloudflareApiException($"{GatewayHttpMethod.name method} {url} gagal setelah retry."))
+            match! this.ProcessResponseAsync(response, method, url, attempt) with
+            | Completed body -> return body
+            | RetryAfterDelay nextAttempt -> return! this.RequestWithRetryAsync(method, url, jsonPayload, nextAttempt)
+            | ExhaustedRetries -> return raise (CloudflareApiException($"{GatewayHttpMethod.name method} {url} gagal setelah retry."))
         }
 
     member private this.RequestWithRetryAsync(method: GatewayHttpMethod, url: string, jsonPayload: string option, attempt: int) : Task<JsonObject> =
         task {
-            let! sendResult = this.SendRequestAsync(method, url, jsonPayload)
-            match sendResult with
+            match! this.SendRequestAsync(method, url, jsonPayload) with
             | Result.Error error -> return! this.RetryNetworkFailureAsync(method, url, jsonPayload, attempt, error)
             | Result.Ok response -> return! this.RetryResponseAsync(method, url, jsonPayload, response, attempt)
         }
 
     member private this.RequestAsync(method: GatewayHttpMethod, path: string, ?queryParams: (string * string) list, ?jsonPayload: string) : Task<JsonObject> =
-        let url = this.BuildUrl(path, queryParams)
-        this.RequestWithRetryAsync(method, url, jsonPayload, 1)
+        this.BuildUrl(path, queryParams) |> fun url -> this.RequestWithRetryAsync(method, url, jsonPayload, 1)
 
     member this.GetCollectionAsync(path: string, ?queryParams: (string * string) list) : Task<JsonObject list> =
-        let response =
-            match queryParams with
-            | Some qp -> this.RequestAsync(Get, path, queryParams = qp)
-            | None -> this.RequestAsync(Get, path)
-
-        response |> Task.map (fun body -> this.ParseResultArray(path, body))
+        match queryParams with
+        | Some qp -> this.RequestAsync(Get, path, queryParams = qp)
+        | None -> this.RequestAsync(Get, path)
+        |> Task.map (fun body -> this.ParseResultArray(path, body))
 
     member private this.GetGatewayListsAsync(queryParams: (string * string) list option) =
-        let response =
-            match queryParams with
-            | Some values -> this.GetCollectionAsync("/lists", queryParams = values)
-            | None -> this.GetCollectionAsync("/lists")
-        response |> Task.map (List.map JsonHelpers.parseGatewayList)
+        match queryParams with
+        | Some values -> this.GetCollectionAsync("/lists", queryParams = values)
+        | None -> this.GetCollectionAsync("/lists")
+        |> Task.map (List.map JsonHelpers.parseGatewayList)
+
+    member private this.FetchPageAsync(path: string, page: int, perPage: int) =
+        async {
+            let query = [ ("page", string page); ("per_page", string perPage) ]
+            let! body = this.RequestAsync(Get, path, queryParams = query) |> Async.AwaitTask
+            let batch = this.ParseResultArray(path, body)
+            let isLast = batch.IsEmpty || this.ParsePaginationComplete(path, page, perPage, body)
+            return batch, isLast
+        }
 
     member this.PaginateAsync(path: string, perPage: int) : Task<JsonObject list> =
-        if perPage < 1 then
-            raise (ArgumentException("Ukuran halaman harus lebih besar dari nol."))
+        if perPage < 1 then raise (ArgumentException("Ukuran halaman harus lebih besar dari nol."))
 
-        let rec fetchPage page accumulated =
-            task {
-                let! body = this.RequestAsync(Get, path, queryParams = [ ("page", string page); ("per_page", string perPage) ])
-                let batch = this.ParseResultArray(path, body)
-                let accumulated = List.fold (fun items item -> item :: items) accumulated batch
-                let paginationComplete = this.ParsePaginationComplete(path, page, perPage, body)
-                let complete = batch.IsEmpty || paginationComplete
-                match complete with
-                | true -> return List.rev accumulated
-                | false -> return! fetchPage (page + 1) accumulated
+        let rec readPage page accumulated =
+            async {
+                let! batch, isLast = this.FetchPageAsync(path, page, perPage)
+                let nextAccumulated = if batch.IsEmpty then accumulated else batch :: accumulated
+                match isLast with
+                | true -> return nextAccumulated |> List.rev |> List.concat
+                | false -> return! readPage (page + 1) nextAccumulated
             }
 
-        fetchPage 1 []
+        readPage 1 [] |> Async.StartImmediateAsTask
 
     interface IListGateway with
         member this.GetAllListsAsync() = this.GetGatewayListsAsync None
-
-        member this.GetDomainListsAsync() =
-            this.GetGatewayListsAsync(Some [ ("filter", "type:DOMAIN") ])
+        member this.GetDomainListsAsync() = this.GetGatewayListsAsync(Some [ ("filter", "type:DOMAIN") ])
 
         member this.GetListItemsAsync(listId) =
             this.PaginateAsync($"/lists/{listId}/items", Constants.ListItemsPerPage)
@@ -446,14 +451,11 @@ type CloudflareGatewayClient(config: RuntimeConfig) =
             this.RequestAsync(Put, $"/lists/{listId}", jsonPayload = json)
             |> JsonHelpers.mapResultAsync JsonHelpers.parseGatewayList $"Update list '{name}' tidak valid."
 
-        member this.DeleteListAsync(listId) =
-            this.RequestAsync(Delete, $"/lists/{listId}")
-            |> Task.map ignore
+        member this.DeleteListAsync(listId) = this.RequestAsync(Delete, $"/lists/{listId}") |> Task.map ignore
 
     interface IPolicyGateway with
         member this.GetAllRulesAsync() =
-            this.GetCollectionAsync("/rules")
-            |> Task.map (List.map JsonHelpers.parseGatewayRule)
+            this.GetCollectionAsync("/rules") |> Task.map (List.map JsonHelpers.parseGatewayRule)
 
         member this.CreateRuleAsync(payload) =
             let json = JsonHelpers.serializeRulePayload payload
@@ -465,10 +467,7 @@ type CloudflareGatewayClient(config: RuntimeConfig) =
             this.RequestAsync(Put, $"/rules/{ruleId}", jsonPayload = json)
             |> JsonHelpers.mapResultAsync JsonHelpers.parseGatewayRule "Update policy tidak valid."
 
-        member this.DeleteRuleAsync(ruleId) =
-            this.RequestAsync(Delete, $"/rules/{ruleId}")
-            |> Task.map ignore
+        member this.DeleteRuleAsync(ruleId) = this.RequestAsync(Delete, $"/rules/{ruleId}") |> Task.map ignore
 
     interface IDisposable with
-        member _.Dispose() =
-            httpClient.Dispose()
+        member _.Dispose() = httpClient.Dispose()

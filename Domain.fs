@@ -1,7 +1,7 @@
 namespace ManageCf
 
 open System
-open System.Collections.Generic
+open System.Buffers.Binary
 open System.Globalization
 open System.Security.Cryptography
 open System.Text
@@ -74,7 +74,6 @@ module Constants =
     let UuidReferenceRegex = Regex(@"\$(" + UuidPatternText + ")", RegexOptions.Compiled)
     let DomainLabelRegex = Regex(@"^(?!-)[a-z0-9_-]{1,63}(?<!-)$", RegexOptions.Compiled)
     let ShardHashRegex = Regex(@"(?:^|[; ])shard_sha256=([0-9a-f]{64})(?:;|$)", RegexOptions.Compiled)
-    let NaturalSplitRegex = Regex(@"(\d+)", RegexOptions.Compiled)
     let WhitespaceRegex = Regex(@"\s+", RegexOptions.Compiled)
 
 type ApplicationCommand =
@@ -290,34 +289,11 @@ module Helpers =
         markers.Contains(Constants.ManagedMarker)
         || not (Set.isEmpty (Set.intersect markers Constants.LegacyManagedMarkers))
 
-    [<Struct>]
-    type NaturalToken =
-        | NumToken of num: int64
-        | TextToken of text: string
+    let private naturalComparer =
+        StringComparer.Create(CultureInfo.InvariantCulture, CompareOptions.NumericOrdering ||| CompareOptions.IgnoreCase)
 
-    let private tokenizeNatural (value: string) =
-        Constants.NaturalSplitRegex.Split(value)
-        |> Array.filter (fun p -> p.Length > 0)
-        |> Array.map (fun part ->
-            match Int64.TryParse(part) with
-            | true, n -> NumToken n
-            | false, _ -> TextToken(part.ToLowerInvariant()))
-
-    let compareNatural (a: string) (b: string) =
-        let ta = tokenizeNatural a
-        let tb = tokenizeNatural b
-        let len = min ta.Length tb.Length
-        let mutable cmp = 0
-        let mutable i = 0
-        while cmp = 0 && i < len do
-            cmp <-
-                match ta[i], tb[i] with
-                | NumToken x, NumToken y -> compare x y
-                | TextToken x, TextToken y -> String.CompareOrdinal(x, y)
-                | NumToken _, TextToken _ -> -1
-                | TextToken _, NumToken _ -> 1
-            i <- i + 1
-        if cmp <> 0 then cmp else compare ta.Length tb.Length
+    /// Urutan "natural": item-2 sebelum item-10.
+    let compareNatural (a: string) (b: string) = naturalComparer.Compare(a, b)
 
     let contentHash (values: seq<string>) =
         use sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256)
@@ -329,67 +305,26 @@ module Helpers =
         Convert.ToHexString(sha.GetHashAndReset()).ToLowerInvariant()
 
     /// Memetakan domain ke shard secara stabil, tanpa bergantung pada urutan.
+    /// Jangan diubah: shard yang sudah ada di Cloudflare bergantung pada rumus ini.
     let shardIndex (domain: string) (shardCount: int) =
-        let hashBytes = SHA256.HashData(Encoding.UTF8.GetBytes(domain))
-        let hex8 = Convert.ToHexString(hashBytes, 0, 4)
-        let value = Convert.ToUInt32(hex8, 16)
+        let hash = SHA256.HashData(Encoding.UTF8.GetBytes(domain))
+        let value = BinaryPrimitives.ReadUInt32BigEndian(ReadOnlySpan<byte>(hash))
         int (value % uint32 shardCount)
 
     let bucketDomains (domains: string list) (shardCount: int) : string list array =
-        let buckets = Array.init shardCount (fun _ -> ResizeArray<string>())
-        for domain in domains do
-            let idx = shardIndex domain shardCount
-            buckets[idx].Add(domain)
-        buckets
-        |> Array.map (fun b ->
-            b.Sort(StringComparer.Ordinal)
-            List.ofSeq b)
+        let grouped =
+            domains
+            |> List.groupBy (fun domain -> shardIndex domain shardCount)
+            |> Map.ofList
+
+        Array.init shardCount (fun idx ->
+            grouped
+            |> Map.tryFind idx
+            |> Option.defaultValue []
+            |> List.sortWith (fun a b -> StringComparer.Ordinal.Compare(a, b)))
 
     let private invalidDomainChars = set [ '/'; '$'; '|'; '*'; '?'; '='; ','; '('; ')'; '{'; '}'; '['; ']'; '\\'; ':' ]
     let private hostPrefixes = set [ "0.0.0.0"; "127.0.0.1"; "::"; "::1" ]
-
-    let private isPythonWhitespace (character: char) =
-        Char.IsWhiteSpace(character) || character >= '\u001c' && character <= '\u001f'
-
-    let private trimPythonWhitespace (value: string) =
-        let mutable start = 0
-        let mutable finish = value.Length - 1
-        while start < value.Length && isPythonWhitespace value[start] do
-            start <- start + 1
-        while finish >= start && isPythonWhitespace value[finish] do
-            finish <- finish - 1
-        value.Substring(start, finish - start + 1)
-
-    let private pythonLineBreakLength (value: string) (index: int) =
-        match value[index] with
-        | '\r' when index + 1 < value.Length && value[index + 1] = '\n' -> 2
-        | '\n' | '\r' | '\v' | '\f' | '\u001c' | '\u001d' | '\u001e' | '\u0085' | '\u2028' | '\u2029' -> 1
-        | _ -> 0
-
-    let splitPythonLines (value: string) =
-        let lines = ResizeArray<string>()
-        let mutable start = 0
-        let mutable index = 0
-        while index < value.Length do
-            let breakLength = pythonLineBreakLength value index
-            if breakLength = 0 then
-                index <- index + 1
-            else
-                lines.Add(value.Substring(start, index - start))
-                index <- index + breakLength
-                start <- index
-        if start < value.Length then
-            lines.Add(value.Substring(start))
-        List.ofSeq lines
-
-    let private splitPythonWhitespace (value: string) =
-        [| let mutable start = 0
-           for index = 0 to value.Length - 1 do
-               let isBoundary = isPythonWhitespace value[index]
-               let hasToken = start < index
-               if isBoundary && hasToken then yield value.Substring(start, index - start)
-               if isBoundary then start <- index + 1
-           if start < value.Length then yield value.Substring(start) |]
 
     let private isIgnoredDomainLine (line: string) =
         String.IsNullOrEmpty(line)
@@ -400,11 +335,9 @@ module Helpers =
         || line.StartsWith("@@")
 
     let private extractDomainCandidate (line: string) =
-        let parts = splitPythonWhitespace line
-        let host: string =
-            match parts with
-            | [| address; domain |] when hostPrefixes.Contains(address) -> domain
-            | values when values.Length >= 2 && hostPrefixes.Contains(values[0]) -> values[1]
+        let host =
+            match line.Split(([||]: char array), StringSplitOptions.RemoveEmptyEntries) with
+            | parts when parts.Length >= 2 && hostPrefixes.Contains(parts[0]) -> parts[1]
             | _ -> line
 
         let stripPrefix (prefix: string) (value: string) =
@@ -426,13 +359,11 @@ module Helpers =
         | _ -> None
 
     let normalizeDomain (raw: string) : string option =
-        let trimmed = raw |> trimPythonWhitespace |> fun value -> value.ToLowerInvariant()
+        let trimmed = raw.Trim().ToLowerInvariant()
         let commentIndex = trimmed.IndexOfAny([| '#'; ';' |])
         let uncommented =
-            match commentIndex with
-            | -1 -> trimmed
-            | index -> trimmed.Substring(0, index)
-            |> trimPythonWhitespace
+            if commentIndex < 0 then trimmed
+            else trimmed.Substring(0, commentIndex).Trim()
         match isIgnoredDomainLine trimmed, uncommented with
         | true, _ | _, "" -> None
         | false, candidate -> candidate |> extractDomainCandidate |> validateDomainCandidate
