@@ -106,11 +106,13 @@ module Config =
         let hash = SHA256.HashData(Encoding.UTF8.GetBytes(identity))
         Convert.ToHexString(hash).ToLowerInvariant().Substring(0, 24)
 
+    let private (|NumberNode|_|) (node: JsonNode) =
+        if node.GetValueKind() = JsonValueKind.Number then Some() else None
+
     let private tryParseAuditTimestamp (node: JsonNode) =
-        if node.GetValueKind() = JsonValueKind.Number then
-            Some(LanguagePrimitives.FloatWithMeasure<seconds>(node.GetValue<float>()))
-        else
-            None
+        match node with
+        | NumberNode -> Some(LanguagePrimitives.FloatWithMeasure<seconds>(node.GetValue<float>()))
+        | _ -> None
 
     let private tryGetAuditTimestamp (node: JsonNode) (config: RuntimeConfig) =
         match node with
@@ -312,22 +314,23 @@ module Config =
 
     let showSettings () =
         let settings = loadSavedSettings ()
-        Console.WriteLine($"Config file: {configPath ()}")
-        Console.WriteLine("Saved settings:")
-        Console.WriteLine($"  List prefix: {settings.ListPrefix}")
-        Console.WriteLine($"  Rule name: {settings.RuleName}")
-        Console.WriteLine($"  Rule name auto: {settings.RuleNameAuto}")
-        Console.WriteLine($"  Upstream URL: {settings.UpstreamUrl}")
-        Console.WriteLine($"  Shard count: {settings.ShardCount}")
-        Console.WriteLine($"  Max workers: {settings.MaxWorkers}")
         let precedence =
             match settings.RulePrecedence with
             | Some value -> string value
             | None -> "auto"
-        Console.WriteLine($"  Rule precedence: {precedence}")
-        Console.WriteLine($"  Minimum domains: {settings.MinimumDomains}")
-        Console.WriteLine($"  Minimum retention ratio: {settings.MinRetentionRatio.ToString(CultureInfo.InvariantCulture)}")
-        Console.WriteLine($"  Strict verify: {settings.StrictVerify}")
+        [ $"Config file: {configPath ()}"
+          "Saved settings:"
+          $"  List prefix: {settings.ListPrefix}"
+          $"  Rule name: {settings.RuleName}"
+          $"  Rule name auto: {settings.RuleNameAuto}"
+          $"  Upstream URL: {settings.UpstreamUrl}"
+          $"  Shard count: {settings.ShardCount}"
+          $"  Max workers: {settings.MaxWorkers}"
+          $"  Rule precedence: {precedence}"
+          $"  Minimum domains: {settings.MinimumDomains}"
+          $"  Minimum retention ratio: {settings.MinRetentionRatio.ToString(CultureInfo.InvariantCulture)}"
+          $"  Strict verify: {settings.StrictVerify}" ]
+        |> List.iter Console.WriteLine
 
     let private promptValue (label: string) (current: string) (parse: string -> 'T) =
         Console.Write($"{label} [{current}]: ")
@@ -418,10 +421,16 @@ module Config =
             readCredential label readValue
         | value -> value
 
+    let private readEnv (name: string) =
+        Environment.GetEnvironmentVariable(name)
+        |> Option.ofObj
+        |> Option.defaultValue ""
+        |> _.Trim()
+
     let loadRuntimeConfig () : RuntimeConfig =
         let settings = loadSavedSettings ()
-        let accountId = Environment.GetEnvironmentVariable("CF_ACCOUNT_ID") |> Option.ofObj |> Option.defaultValue "" |> fun value -> value.Trim()
-        let apiToken = Environment.GetEnvironmentVariable("CF_API_TOKEN") |> Option.ofObj |> Option.defaultValue "" |> fun value -> value.Trim()
+        let accountId = readEnv "CF_ACCOUNT_ID"
+        let apiToken = readEnv "CF_API_TOKEN"
         let missing = missingCredentialNames accountId apiToken
 
         match missing, Console.IsInputRedirected with

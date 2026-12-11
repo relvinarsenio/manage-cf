@@ -1,28 +1,20 @@
 namespace ManageCf
 
-open System
+open System.Threading
 
 type OperationReporter(logger: string -> LogLevel -> unit, ?progress: int -> int -> string -> unit) =
-    let gate = obj ()
     let mutable progressDone = 0
 
     interface IReporter with
         member _.Log(message, ?level) =
-            let lvl = defaultArg level LogLevel.Info
-            logger message lvl
+            logger message (defaultArg level LogLevel.Info)
 
         member _.SetProgress(doneCount, total, phase) =
-            match progress with
-            | Some cb -> cb doneCount total phase
-            | None -> ()
+            progress |> Option.iter (fun cb -> cb doneCount total phase)
 
         member _.ResetProgress(?doneCount) =
-            lock gate (fun () ->
-                progressDone <- defaultArg doneCount 0)
+            Volatile.Write(&progressDone, defaultArg doneCount 0)
 
         member this.AdvanceProgress(total, phase) =
-            let doneNow =
-                lock gate (fun () ->
-                    progressDone <- progressDone + 1
-                    progressDone)
+            let doneNow = Interlocked.Increment(&progressDone)
             (this :> IReporter).SetProgress(doneNow, total, phase)
