@@ -51,12 +51,7 @@ type ListManager(config: RuntimeConfig, client: IListGateway, reporter: IReporte
 
     member private _.EnsureCapacityAsync(createCount: int) =
         task {
-            let configuredLimit =
-                (Environment.GetEnvironmentVariable("CF_MAX_GATEWAY_LISTS") |> Option.ofObj |> Option.defaultValue "").Trim()
-            let listLimit =
-                match configuredLimit with
-                | "" -> Constants.MaxGatewayLists
-                | value -> Config.parsePositiveInt value "Batas Gateway Lists" None
+            let listLimit = Constants.MaxGatewayLists
 
             let! allLists = client.GetAllListsAsync()
             let existingCount = allLists.Length
@@ -66,8 +61,7 @@ type ListManager(config: RuntimeConfig, client: IListGateway, reporter: IReporte
                 raise (CloudflareApiException(
                     $"Kuota Gateway Lists tidak mencukupi: saat ini ada {existingCount} list, " +
                     $"sinkronisasi perlu membuat {createCount} list baru (total {projectedCount}), " +
-                    $"sedangkan batas konfigurasi {listLimit}. Tidak ada list yang dibuat atau dihapus. " +
-                    "Untuk akun dengan limit khusus, atur CF_MAX_GATEWAY_LISTS sesuai kuota akun."))
+                    $"sedangkan batas maksimum {listLimit}. Tidak ada list yang dibuat atau dihapus."))
             | false -> return ()
         }
 
@@ -122,6 +116,10 @@ type ListManager(config: RuntimeConfig, client: IListGateway, reporter: IReporte
         task {
             let settings = config.Settings
             let shardCount = settings.ShardCount
+            if shardCount < 1 || shardCount > Constants.MaxGatewayLists then
+                raise (CloudflareApiException(
+                    $"Jumlah shard harus antara 1 dan {Constants.MaxGatewayLists}; tidak ada bucket yang dialokasikan."))
+
             let buckets = Helpers.bucketDomains domains shardCount
             let sourceHash = Helpers.contentHash domains
 

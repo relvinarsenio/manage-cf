@@ -140,6 +140,9 @@ module Config =
         | (true, n), Some maxVal when n > maxVal -> invalidValue $"{label} maksimal {maxVal}."
         | (true, n), _ -> n
 
+    let private parseShardCount value =
+        parsePositiveInt value "Jumlah shard" (Some Constants.MaxGatewayLists)
+
     let parseRatio (value: string) =
         match Double.TryParse(value.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture) with
         | false, _ -> invalidValue "Rasio retensi harus berupa angka."
@@ -265,6 +268,8 @@ module Config =
             let ruleName =
                 match auto, storedRule with
                 | true, _ -> Helpers.autoRuleName prefix
+                | false, value when String.IsNullOrWhiteSpace(value) ->
+                    invalidValue "Nama firewall policy tidak boleh kosong saat rule_name_auto=false."
                 | false, value -> value
 
             let precRaw =
@@ -276,7 +281,7 @@ module Config =
             { ListPrefix = prefix
               RuleName = ruleName
               UpstreamUrl = validateUrl (getString "upstream_url" defaults.UpstreamUrl)
-              ShardCount = parsePositiveInt (getString "shard_count" (string defaults.ShardCount)) "Jumlah shard" None
+              ShardCount = parseShardCount (getString "shard_count" (string defaults.ShardCount))
               MaxWorkers = parsePositiveInt (getString "max_workers" (string defaults.MaxWorkers)) "Workers" (Some 32)
               RulePrecedence = parsePrecedence precRaw
               MinimumDomains = parsePositiveInt (getString "minimum_domains" (string defaults.MinimumDomains)) "Minimum domain" None
@@ -359,7 +364,7 @@ module Config =
         | "auto" -> None
         | value -> parsePrecedence value
 
-    let configureFromConsole () =
+    let configureFromConsole (shardCountLocked: bool) =
         if Console.IsInputRedirected then
             raise (InvalidOperationException("Perintah config memerlukan terminal interaktif."))
 
@@ -377,7 +382,13 @@ module Config =
                 if String.IsNullOrEmpty(name) then invalidValue "Nama firewall policy tidak boleh kosong."
                 name)
         let upstreamUrl = promptValue "Upstream HTTPS URL" current.UpstreamUrl validateUrl
-        let shardCount = promptValue "Shard count (changing after sync rewrites all shards)" (string current.ShardCount) (fun value -> parsePositiveInt value "Jumlah shard" None)
+        let shardCount =
+            match shardCountLocked with
+            | true ->
+                Console.WriteLine($"Shard count [{current.ShardCount}] dikunci karena resource sudah ada atau tidak dapat diverifikasi.")
+                current.ShardCount
+            | false ->
+                promptValue "Shard count (changing after sync rewrites all shards)" (string current.ShardCount) parseShardCount
         let maxWorkers = promptValue "Max workers (1-32)" (string current.MaxWorkers) (fun value -> parsePositiveInt value "Workers" (Some 32))
         let precedence = promptValue "Policy precedence (integer or auto)" (formatPrecedence current.RulePrecedence) parseOptionalPrecedence
         let minimumDomains = promptValue "Minimum upstream domains" (string current.MinimumDomains) (fun value -> parsePositiveInt value "Minimum domain" None)

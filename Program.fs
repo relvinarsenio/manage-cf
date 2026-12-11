@@ -89,6 +89,24 @@ module Program =
             Console.Error.WriteLine($"ERROR: {ex.Message}")
             1
 
+    let private configureSettings () =
+        if Console.IsInputRedirected then
+            raise (InvalidOperationException("Perintah config memerlukan terminal interaktif."))
+
+        let shardCountLocked =
+            try
+                let config = Config.loadRuntimeConfig ()
+                let logger (message: string) (level: LogLevel) =
+                    Console.Error.WriteLine($"[{level.AsString.ToUpperInvariant()}] {message}")
+                use service = ServiceFactory.createBlocklistService config logger None
+                let status = service.StatusAsync().GetAwaiter().GetResult()
+                not status.Lists.IsEmpty || not status.Orphans.IsEmpty
+            with ex ->
+                Console.Error.WriteLine($"WARNING: Resource tidak dapat diverifikasi ({ex.Message}). Jumlah shard dikunci demi keamanan.")
+                true
+
+        Config.configureFromConsole shardCountLocked
+
     let private printHelp () =
         [| "manage-cf - Manage Cloudflare Gateway DNS blocklists."
            ""
@@ -152,7 +170,7 @@ module Program =
                 1
         | Result.Ok ConfigureSettings ->
             try
-                Config.configureFromConsole ()
+                configureSettings ()
                 0
             with ex ->
                 Console.Error.WriteLine($"ERROR: {ex.Message}")

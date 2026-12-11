@@ -311,12 +311,15 @@ type CloudflareGatewayClient(config: RuntimeConfig) =
 
     member private _.ParseResultArray(path: string, body: JsonObject) =
         match JsonHelpers.tryGetProp body "result" with
-        | None -> []
+        | None -> raise (CloudflareApiException($"Response {path} tidak menyertakan properti result."))
         | Some (:? JsonArray as arr) ->
             arr
-            |> Seq.choose (function
-                | :? JsonObject as item -> Some item
-                | _ -> None)
+            |> Seq.mapi (fun index item -> index, item)
+            |> Seq.map (function
+                | _, (:? JsonObject as item) -> item
+                | index, _ ->
+                    raise (CloudflareApiException(
+                        $"Elemen result ke-{index} pada response {path} bukan object.")))
             |> List.ofSeq
         | _ -> raise (CloudflareApiException($"Result {path} bukan array."))
 
@@ -389,7 +392,8 @@ type CloudflareGatewayClient(config: RuntimeConfig) =
                 let! body = this.RequestAsync(Get, path, queryParams = [ ("page", string page); ("per_page", string perPage) ])
                 let batch = this.ParseResultArray(path, body)
                 let accumulated = List.fold (fun items item -> item :: items) accumulated batch
-                let complete = batch.IsEmpty || this.ParsePaginationComplete(path, page, perPage, body)
+                let paginationComplete = this.ParsePaginationComplete(path, page, perPage, body)
+                let complete = batch.IsEmpty || paginationComplete
                 match complete with
                 | true -> return List.rev accumulated
                 | false -> return! fetchPage (page + 1) accumulated

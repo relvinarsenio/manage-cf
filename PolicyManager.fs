@@ -121,29 +121,47 @@ type PolicyManager(config: RuntimeConfig, client: IPolicyGateway, reporter: IRep
                     raise (CloudflareApiException($"Ditemukan {rules.Length} matching policy, seharusnya satu."))
 
                 let rule = rules.Head
-                let blockPageEnabled = rule.RuleSettings |> Option.exists (fun settings -> settings.BlockPageEnabled)
-
-                let valid =
-                    Helpers.hasManagedMarker rule.Description
-                    && rule.Enabled
-                    && rule.Action = "block"
-                    && rule.Filters = [ "dns" ]
-                    && blockPageEnabled
-
-                match valid with
-                | false -> raise (CloudflareApiException("Policy atau Modify Gateway block behavior tidak sesuai."))
-                | true -> ()
-
-                let expected = active |> List.map (fun item -> item.Id) |> Set.ofList
-                let actual =
+                let expected = this.BuildPayload(active)
+                let expectedReferences = active |> List.map (fun item -> item.Id) |> Set.ofList
+                let actualReferences =
                     Constants.UuidReferenceRegex.Matches(rule.Traffic)
                     |> Seq.cast<System.Text.RegularExpressions.Match>
                     |> Seq.map (fun m -> m.Groups[1].Value)
                     |> Set.ofSeq
 
-                if actual <> expected then
-                    let missing = Set.difference expected actual |> Set.toList |> String.concat ", "
-                    let unexpected = Set.difference actual expected |> Set.toList |> String.concat ", "
+                let ruleSettingsMatch =
+                    rule.RuleSettings
+                    |> Option.exists (fun settings ->
+                        settings.BlockPageEnabled
+                        && settings.BlockReason = expected.RuleSettings.BlockReason)
+
+                let precedenceMatches =
+                    match config.Settings.RulePrecedence, rule.Precedence with
+                    | None, _ -> true
+                    | Some expectedPrecedence, Some actualPrecedence -> expectedPrecedence = actualPrecedence
+                    | Some _, None -> false
+
+                let actualTraffic = Helpers.normalizeExpression rule.Traffic
+                let expectedTraffic = Helpers.normalizeExpression expected.Traffic
+                let trafficMatches = String.Equals(actualTraffic, expectedTraffic, StringComparison.Ordinal)
+
+                let mismatches =
+                    [ not (Helpers.hasManagedMarker rule.Description), "ownership marker"
+                      not rule.Enabled, "enabled"
+                      rule.Action <> expected.Action, "action"
+                      rule.Filters <> expected.Filters, "DNS filter"
+                      not ruleSettingsMatch, "block page atau block reason"
+                      not precedenceMatches, "precedence"
+                      not trafficMatches, "ekspresi traffic" ]
+                    |> List.choose (fun (mismatch, field) -> if mismatch then Some field else None)
+
+                if not mismatches.IsEmpty then
+                    let mismatchList = String.concat ", " mismatches
+                    raise (CloudflareApiException($"Policy tidak sesuai konfigurasi pada field: {mismatchList}."))
+
+                if actualReferences <> expectedReferences then
+                    let missing = Set.difference expectedReferences actualReferences |> Set.toList |> String.concat ", "
+                    let unexpected = Set.difference actualReferences expectedReferences |> Set.toList |> String.concat ", "
                     raise (CloudflareApiException($"Referensi policy berbeda: missing=[{missing}], unexpected=[{unexpected}]"))
 
                 reporter.Log($"Policy terverifikasi: {rule.Id} (block behavior aktif)", LogLevel.Success)
