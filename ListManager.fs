@@ -184,7 +184,6 @@ type ListManager(config: RuntimeConfig, client: IListGateway, reporter: IReporte
             return
                 { Tasks = tasks
                   ActiveByIndex = activeByIndex
-                  VerifyTasks = []
                   Skipped = skipped
                   Obsolete = obsolete }
         }
@@ -306,7 +305,7 @@ type ListManager(config: RuntimeConfig, client: IListGateway, reporter: IReporte
                     |> List.fold
                         (fun (active: Map<int, GatewayList>, verify: (GatewayList * string list) list) (result: ShardResult) ->
                             active.Add(result.Index, result.Remote), (result.Remote, result.Domains) :: verify)
-                        (shardPlan.ActiveByIndex, List.rev shardPlan.VerifyTasks)
+                        (shardPlan.ActiveByIndex, [])
                 let verifyTasks = List.rev pendingVerifyTasks
 
                 let missing =

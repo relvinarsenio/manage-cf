@@ -190,7 +190,6 @@ module private GatewayHttpMethod =
 type private ResponseOutcome<'T> =
     | Completed of 'T
     | RetryAfterDelay of nextAttempt: int
-    | ExhaustedRetries
 
 module private HttpStatusPatterns =
     let (|RateLimited|ServerError|OtherStatus|) (status: HttpStatusCode) =
@@ -334,8 +333,7 @@ type CloudflareGatewayClient(config: RuntimeConfig) =
             match retryDelay with
             | Some seconds ->
                 do! Task.Delay(TimeSpan.FromSeconds(float seconds))
-                let nextAttempt = attempt + 1
-                return if nextAttempt <= Constants.MaxRetries then RetryAfterDelay nextAttempt else ExhaustedRetries
+                return RetryAfterDelay (attempt + 1)
             | None ->
                 let! rawText = response.Content.ReadAsStringAsync()
                 return Completed(this.ParseAttemptResponse(statusCode, response.IsSuccessStatusCode, rawText, method, url))
@@ -343,7 +341,7 @@ type CloudflareGatewayClient(config: RuntimeConfig) =
 
     member private _.ParseResultArray(path: string, body: JsonObject) =
         match JsonHelpers.tryGetProp body "result" with
-        | None -> raise (CloudflareApiException($"Response {path} tidak menyertakan properti result."))
+        | None -> []
         | Some (:? JsonArray as arr) ->
             arr
             |> Seq.mapi (fun index -> function
@@ -385,7 +383,6 @@ type CloudflareGatewayClient(config: RuntimeConfig) =
             match! this.ProcessResponseAsync(response, method, url, attempt) with
             | Completed body -> return body
             | RetryAfterDelay nextAttempt -> return! this.RequestWithRetryAsync(method, url, jsonPayload, nextAttempt)
-            | ExhaustedRetries -> return raise (CloudflareApiException($"{GatewayHttpMethod.name method} {url} gagal setelah retry."))
         }
 
     member private this.RequestWithRetryAsync(method: GatewayHttpMethod, url: string, jsonPayload: string option, attempt: int) : Task<JsonObject> =
@@ -410,10 +407,10 @@ type CloudflareGatewayClient(config: RuntimeConfig) =
         | None -> this.GetCollectionAsync("/lists")
         |> Task.map (List.map JsonHelpers.parseGatewayList)
 
-    member private this.FetchPageAsync(path: string, page: int, perPage: int) =
-        async {
+    member private this.FetchPageAsync(path: string, page: int, perPage: int) : Task<JsonObject list * bool> =
+        task {
             let query = [ ("page", string page); ("per_page", string perPage) ]
-            let! body = this.RequestAsync(Get, path, queryParams = query) |> Async.AwaitTask
+            let! body = this.RequestAsync(Get, path, queryParams = query)
             let batch = this.ParseResultArray(path, body)
             let isLast = batch.IsEmpty || this.ParsePaginationComplete(path, page, perPage, body)
             return batch, isLast
@@ -423,7 +420,7 @@ type CloudflareGatewayClient(config: RuntimeConfig) =
         if perPage < 1 then raise (ArgumentException("Ukuran halaman harus lebih besar dari nol."))
 
         let rec readPage page accumulated =
-            async {
+            task {
                 let! batch, isLast = this.FetchPageAsync(path, page, perPage)
                 let nextAccumulated = if batch.IsEmpty then accumulated else batch :: accumulated
                 match isLast with
@@ -431,7 +428,7 @@ type CloudflareGatewayClient(config: RuntimeConfig) =
                 | false -> return! readPage (page + 1) nextAccumulated
             }
 
-        readPage 1 [] |> Async.StartImmediateAsTask
+        readPage 1 []
 
     interface IListGateway with
         member this.GetAllListsAsync() = this.GetGatewayListsAsync None

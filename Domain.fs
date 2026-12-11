@@ -192,7 +192,6 @@ type ShardResult =
 type ShardPlan =
     { Tasks: ShardTask list
       ActiveByIndex: Map<int, GatewayList>
-      VerifyTasks: (GatewayList * string list) list
       Skipped: int
       Obsolete: GatewayList list }
 
