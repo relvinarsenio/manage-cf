@@ -148,7 +148,7 @@ type ListManager(config: RuntimeConfig, client: IListGateway, reporter: IReporte
                 match auditTasks.Length with
                 | 0 -> Task.FromResult(Map.empty<string, bool>)
                 | count ->
-                    reporter.Log($"Audit integritas: memeriksa {count} shard yang akan SKIP")
+                    reporter.Log($"Mengecek {count} shard yang berstatus SKIP.")
                     Concurrency.runConcurrentlyAsync auditTasks this.AuditOneListAsync settings.MaxWorkers None
                     |> Task.map Map.ofList
 

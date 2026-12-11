@@ -61,7 +61,7 @@ type BlocklistService
 
             let auditAll = lists.IntegrityAuditDue()
             if auditAll then
-                reporter.Log("Audit integritas penuh dijalankan untuk memvalidasi shard yang metadata-nya mengindikasikan SKIP.")
+                reporter.Log("Mengecek ulang seluruh isi shard yang sebelumnya di-skip.")
 
             let! plan = lists.SynchronizeAsync(domains, inventory.ManagedLists, auditAll)
             do! lists.VerifyListsAsync(plan.VerifyTasks)
